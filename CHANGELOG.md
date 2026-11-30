@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.6 (2026-11-30)
+
+- `IOSignal` (asyncio and `iosignal.sync`): a PING is answered only by a PONG. Other messages show that the server
+  reaches the client, not that what the client sends reaches the server. A client that sent something pings 20 s
+  (`active_ping_period`) after the last PONG even while messages keep coming in. With no PONG the connection is
+  closed after 15 s when nothing came in, or after 60 s (`pong_busy_timeout`) while messages keep coming in, since
+  the PONG may wait behind them. Sends that wait with none finished for 10 s (`send_stall_timeout`) also close it.
+  A link that died one way (commands stuck, messages still arriving) now reconnects instead of staying. The same
+  rule as the JS browser client and the Kotlin client.
+- `iosignal.mclient.Client` (boards, `cong://`): the same rule (`active_ping_ms`, `pong_busy_timeout_ms`,
+  `send_stall_ms`; the periods are now attributes). A dead connection is aborted instead of closed, so a stalled
+  write no longer keeps it open.
+
 ## 0.2.5 (2026-11-28)
 
 - `iosignal-repl repl` (typed, pasted and piped input) and `ReplSession.send`: input goes out as 1 kB frames, a burst

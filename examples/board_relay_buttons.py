@@ -1,4 +1,4 @@
-# example: kind=main; title=릴레이 버튼 제어기; pins=버튼 0, 1; about=버튼 두 개로 다른 relay4.1 장치를 켜고 끕니다. TARGET에 그 장치의 CID를 넣으세요
+# example: kind=main; title=릴레이 버튼 제어기; pins=버튼 0, 1; about=버튼 두 개로 다른 relay4.1 장치를 켜고 끕니다. TARGET에 그 장치의 CID를 넣으세요; title_en=Relay button controller; pins_en=buttons 0, 1; about_en=Two buttons turn another relay4.1 device on and off. Put its CID in TARGET
 # main.py for a board (made on an ESP32-C3): buttons on GPIO 0 and 1 toggle r1 and r2 of a relay4.1
 # device (set TARGET to its CID). Copy it to the board as /main.py (web IDE, or iosignal-repl put).
 #

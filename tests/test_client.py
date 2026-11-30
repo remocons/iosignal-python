@@ -20,6 +20,8 @@ class FakeTransport:
     async def send(self, data):
         if self.closed:
             raise ConnectionError("closed")
+        while self.server.stall_sends and not self.closed:  # a transport whose buffer does not drain
+            await asyncio.sleep(0.01)
         self.server.handle(self, bytes(data))
 
     async def recv(self):
@@ -52,6 +54,7 @@ class FakeServer:
         self.subscribed = []
         self.next_cid = 0
         self.refuse = 0
+        self.stall_sends = False
 
     async def connect(self, url):
         self.urls.append(url)
@@ -133,7 +136,8 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         io = IOSignal("ws://test", connect=server.connect)
         io.check_period = periods.get("check", 0.02)
         io.reconnect_base = periods.get("base", 0.02)
-        for k in ("ping_period", "pong_timeout", "hello_timeout", "call_timeout"):
+        for k in ("ping_period", "pong_timeout", "hello_timeout", "call_timeout", "active_ping_period",
+                  "pong_busy_timeout", "send_stall_timeout"):
             if k in periods:
                 setattr(io, k, periods[k])
         self.errors = []
@@ -289,6 +293,76 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await io.wait_for(State.CLOSED, timeout=2)
         self.assertTrue(any("no reply" in str(e) for e in self.errors))
         server.answer = True
+        await io.wait_for(State.READY, timeout=2)
+
+    async def _feed(self, server, stop):
+        """Server -> every client: a message on "feed" every 20 ms (a busy downlink)."""
+        while not stop.is_set():
+            for t in list(server.conns):
+                t.push(signal_packet("feed", 1, b"x"))
+            await asyncio.sleep(0.02)
+
+    async def test_messages_do_not_answer_a_ping_and_a_busy_link_waits_longer(self):
+        # The server stops taking what the client sends (a link dead one way) but its messages keep coming in.
+        server = FakeServer()
+        io = self.make(server, ping_period=60, active_ping_period=0.1, pong_timeout=0.1, pong_busy_timeout=0.6)
+        io.open()
+        await io.ready()
+        io.subscribe("feed")
+        stop = asyncio.Event()
+        feeder = asyncio.get_running_loop().create_task(self._feed(server, stop))
+        self.addAsyncCleanup(lambda: (stop.set(), feeder)[1])
+        # Working both ways: PINGs after sending get PONGs, the connection stays.
+        for _ in range(5):
+            io.signal("other", "a")
+            await asyncio.sleep(0.1)
+        self.assertEqual(State.READY, io.state)
+        self.assertTrue(any(d[0] == IOMsg.PING for _, d in server.received))
+        server.answer = False
+        io.signal("other", "lost")
+        started = asyncio.get_running_loop().time()
+        await io.wait_for(State.CLOSED, timeout=3)
+        took = asyncio.get_running_loop().time() - started
+        self.assertGreaterEqual(took, 0.5, "waited for a PONG behind the incoming messages")
+        self.assertTrue(any("no PONG in 0.6 s although messages keep coming in" in str(e) for e in self.errors),
+                        self.errors)
+        server.answer = True
+        await io.wait_for(State.READY, timeout=2)
+
+    async def test_a_quiet_ping_without_pong_closes_after_pong_timeout(self):
+        server = FakeServer()
+        io = self.make(server, ping_period=0.05, pong_timeout=0.1, pong_busy_timeout=5)
+        io.open()
+        await io.ready()
+        server.answer = False
+        started = asyncio.get_running_loop().time()
+        await io.wait_for(State.CLOSED, timeout=2)
+        self.assertLess(asyncio.get_running_loop().time() - started, 1.0, "quiet: not the busy wait")
+        self.assertTrue(any("no reply from the server in 0.1 s" in str(e) for e in self.errors), self.errors)
+
+    async def test_sending_pings_only_while_something_was_sent(self):
+        server = FakeServer()
+        io = self.make(server, ping_period=60, active_ping_period=0.1)
+        io.open()
+        await io.ready()
+        await io.ping_server()                   # a PONG: nothing sent since
+        before = sum(1 for _, d in server.received if d[0] == IOMsg.PING)
+        await asyncio.sleep(0.3)
+        self.assertEqual(before, sum(1 for _, d in server.received if d[0] == IOMsg.PING), "nothing sent: no PING")
+        io.signal("other", "a")
+        await until(lambda: sum(1 for _, d in server.received if d[0] == IOMsg.PING) > before)
+        await until(lambda: not io._sent_since_ack)  # its PONG
+
+    async def test_a_send_that_does_not_move_closes_the_connection(self):
+        server = FakeServer()
+        io = self.make(server, ping_period=60, active_ping_period=60, send_stall_timeout=0.2)
+        io.open()
+        await io.ready()
+        server.stall_sends = True
+        io.signal("other", "stuck")
+        await io.wait_for(State.CLOSED, timeout=2)
+        self.assertTrue(any("nothing went out in 0.2 s" in str(e) for e in self.errors), self.errors)
+        server.stall_sends = False
         await io.wait_for(State.READY, timeout=2)
 
     async def test_ping_server(self):
