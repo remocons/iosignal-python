@@ -41,6 +41,7 @@
     "tests/mpy_x25519.py",
     "tests/test_boho.py",
     "tests/test_client.py",
+    "tests/test_mclient.py",
     "tests/test_devices.py",
     "tests/test_js_vectors.py",
     "tests/test_mbp.py",
