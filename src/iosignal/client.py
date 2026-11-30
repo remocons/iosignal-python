@@ -41,6 +41,15 @@ log = logging.getLogger("iosignal")
 CONNECTION_CHECKER_PERIOD = 3.0
 CLIENT_PING_PERIOD = 40.0
 PONG_TIMEOUT = 15.0
+# Only a PONG answers a PING: other messages show that the server reaches this client, not that what it
+# sends reaches the server. A client that sent something pings ACTIVE_PING_PERIOD after the last PONG even
+# while messages keep coming in. While they keep coming in, the PONG may wait behind them, so a PING without
+# a PONG is closed after PONG_BUSY_TIMEOUT; with nothing coming in, after PONG_TIMEOUT. Sends that wait and
+# do not move for SEND_STALL_TIMEOUT close the connection. (JS iosignal SIZE_LIMIT, the browser client's
+# pongCheck; the Kotlin client the same, 2026-11-30.)
+ACTIVE_PING_PERIOD = 20.0
+PONG_BUSY_TIMEOUT = 60.0
+SEND_STALL_TIMEOUT = 10.0
 SERVER_HELLO_TIMEOUT = 15.0
 RECONNECT_JITTER = 1.0
 RECONNECT_BASE = 3.0
@@ -200,6 +209,9 @@ class IOSignal:
         self.check_period = CONNECTION_CHECKER_PERIOD
         self.ping_period = CLIENT_PING_PERIOD
         self.pong_timeout = PONG_TIMEOUT
+        self.active_ping_period = ACTIVE_PING_PERIOD
+        self.pong_busy_timeout = PONG_BUSY_TIMEOUT
+        self.send_stall_timeout = SEND_STALL_TIMEOUT
         self.hello_timeout = SERVER_HELLO_TIMEOUT
         self.reconnect_base = RECONNECT_BASE
         self.call_timeout = PROMISE_TIMEOUT
@@ -225,6 +237,11 @@ class IOSignal:
         self._last_rx = time.monotonic()
         self._ping_sent_at = 0.0
         self._pings_out = 0  # PINGs sent on this socket that no PONG has answered yet
+        self._pong_at = time.monotonic()  # last PONG, or the opening of the connection
+        self._sent_since_ack = False  # something besides PING/PONG went out since then
+        self._queued = 0  # packets handed to the writer task on this socket, and those it finished
+        self._written = 0
+        self._write_moved_at = time.monotonic()  # when _written last changed, or nothing waited
         self._ping_server_waiting = False
         self._send_error = ""  # why the last send was refused: "over size" or "not connected"
         self._hello_pending_since = 0.0
@@ -578,6 +595,11 @@ class IOSignal:
             return False
         self._queue.put_nowait(packet)
         self.tx += 1
+        if not self._queued - self._written:
+            self._write_moved_at = time.monotonic()  # the wait for this one starts now
+        self._queued += 1
+        if packet[0] != IOMsg.PING and packet[0] != IOMsg.PONG:
+            self._sent_since_ack = True
         return True
 
     # ---- connection
@@ -601,9 +623,10 @@ class IOSignal:
             transport = await self._connect_fn(target)
             if gen != self._gen:
                 return
-            self._last_rx = time.monotonic()
+            self._last_rx = self._pong_at = time.monotonic()
             self._ping_sent_at = 0.0
             self._pings_out = 0
+            self._sent_since_ack = False
             self._set_state(State.OPEN)
             writer = asyncio.get_running_loop().create_task(self._write(transport, queue))
             while True:
@@ -614,7 +637,6 @@ class IOSignal:
                     continue
                 self.rx += 1
                 self._last_rx = time.monotonic()
-                self._ping_sent_at = 0.0
                 try:
                     self._on_data(data)
                 except Exception as e:  # noqa: BLE001 - a bad packet must not stop the loop
@@ -640,6 +662,9 @@ class IOSignal:
             while True:
                 packet = await queue.get()
                 await transport.send(packet)
+                if queue is self._queue:
+                    self._written += 1
+                    self._write_moved_at = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - closing ends recv() in the socket task, which reports the drop
@@ -652,6 +677,7 @@ class IOSignal:
         self._challenge = None
         self._ping_sent_at = 0.0
         self._pings_out = 0
+        self._queued = self._written = 0
         self._hello_pending_since = 0.0
         if self._boho is not None:
             self._boho.deauthorize()
@@ -712,10 +738,25 @@ class IOSignal:
         if self._hello_pending_since and now - self._hello_pending_since > self.hello_timeout:
             self._abandon(f"no reply from the server in {self.hello_timeout:g} s")
             return
-        if self._ping_sent_at and now - self._ping_sent_at > self.pong_timeout:
-            self._abandon(f"no reply from the server in {self.pong_timeout:g} s; reconnecting")
+        if self._ping_sent_at:
+            # No PONG: dead, or dead one way. With nothing coming in after pong_timeout; while messages keep
+            # coming in the PONG may be behind them, so after pong_busy_timeout.
+            waited = now - self._ping_sent_at
+            quiet = now - self._last_rx > self.pong_timeout
+            if waited > self.pong_timeout and (quiet or waited > self.pong_busy_timeout):
+                self._abandon(f"no reply from the server in {self.pong_timeout:g} s; reconnecting" if quiet else
+                              f"no PONG in {self.pong_busy_timeout:g} s although messages keep coming in; reconnecting")
+                return
+        # Sends waiting with none finished: the writer is blocked (the transport's buffer is full and does
+        # not drain). Small messages fit the system's socket buffer and do not show here; the PING after
+        # sending covers those.
+        if self._queued > self._written and now - self._write_moved_at > self.send_stall_timeout:
+            self._abandon(f"nothing went out in {self.send_stall_timeout:g} s; reconnecting")
             return
-        if not self._ping_sent_at and now - self._last_rx > self.ping_period:
+        # Quiet for ping_period (sending does not show the server is there), or sent something with no PONG
+        # for active_ping_period (receiving does not show the server gets it).
+        if not self._ping_sent_at and (now - self._last_rx > self.ping_period or
+                                       (self._sent_since_ack and now - self._pong_at > self.active_ping_period)):
             self.ping()
 
     def _redirect(self, new_url: str) -> None:
@@ -792,6 +833,10 @@ class IOSignal:
         elif t == IOMsg.PONG:
             if self._pings_out > 0:
                 self._pings_out -= 1
+            # Only a PONG answers a PING (see ACTIVE_PING_PERIOD).
+            self._ping_sent_at = 0.0
+            self._pong_at = time.monotonic()
+            self._sent_since_ack = False
             self._emit("pong")
         elif t == IOMsg.QUOTA_LEVEL:
             if len(buffer) > 1:

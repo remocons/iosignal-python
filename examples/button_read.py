@@ -1,6 +1,6 @@
-# example: kind=run; title=버튼 읽기; pins=버튼 0; about=20초 동안 버튼을 누를 때마다 출력합니다
+# example: kind=run; title=버튼 읽기; pins=버튼 0; about=20초 동안 버튼을 누를 때마다 출력합니다; title_en=Read a button; pins_en=button 0; about_en=Prints every button press for 20 seconds
 # Prints each press of a button for 20 seconds. GPIO 0 is the BOOT button on most ESP32 boards (ESP32-C3: 9).
-# The button connects the pin to GND; the internal pull-up keeps it high otherwise. 중지 (Ctrl-C) stops it.
+# The button connects the pin to GND; the internal pull-up keeps it high otherwise. Stop (중지) or Ctrl-C stops it.
 import time
 
 from machine import Pin

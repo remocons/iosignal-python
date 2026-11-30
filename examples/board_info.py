@@ -1,4 +1,4 @@
-# example: kind=run; title=보드 정보; about=버전, 칩, 메모리, 플래시, Wi-Fi, IOSignal 연결을 보여 줍니다. 보드를 바꾸지 않습니다
+# example: kind=run; title=보드 정보; about=버전, 칩, 메모리, 플래시, Wi-Fi, IOSignal 연결을 보여 줍니다. 보드를 바꾸지 않습니다; title_en=Board info; about_en=Shows the version, chip, memory, flash, Wi-Fi and IOSignal link. Changes nothing on the board
 # Prints what the board is: MicroPython version, chip, CPU clock, free memory, flash space, Wi-Fi address and
 # the IOSignal link (CID, logged in or anonymous). Changes nothing on the board.
 import gc

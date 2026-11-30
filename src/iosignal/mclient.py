@@ -41,6 +41,14 @@ except AttributeError:  # CPython
 
 PING_PERIOD_MS = 40000
 PONG_TIMEOUT_MS = 15000
+# Only a PONG answers a PING: other messages show that the server reaches the board, not that what the
+# board sends reaches the server. A board that sent something pings ACTIVE_PING_MS after the last PONG
+# even while messages keep coming in. While they keep coming in, the PONG may wait behind them, so a PING
+# without a PONG is closed after PONG_BUSY_TIMEOUT_MS; with nothing coming in, after PONG_TIMEOUT_MS. A
+# write that does not finish in SEND_STALL_MS closes the connection. (The client.py and JS browser rule.)
+ACTIVE_PING_MS = 20000
+PONG_BUSY_TIMEOUT_MS = 60000
+SEND_STALL_MS = 10000
 HELLO_TIMEOUT_MS = 15000
 CALL_TIMEOUT_MS = 5000
 
@@ -81,6 +89,16 @@ class Client:
         self._mid = 0
         self._last_rx = _ticks_ms()
         self._ping_at = 0
+        self._pong_at = self._last_rx  # last PONG, or the connect
+        self._sent_since_ack = False  # something besides PING/PONG went out since then
+        self._writing_since = 0  # ticks_ms when the current write began; 0 while none is under way
+        # Periods in milliseconds; tests shorten them.
+        self.ping_period_ms = PING_PERIOD_MS
+        self.pong_timeout_ms = PONG_TIMEOUT_MS
+        self.active_ping_ms = ACTIVE_PING_MS
+        self.pong_busy_timeout_ms = PONG_BUSY_TIMEOUT_MS
+        self.send_stall_ms = SEND_STALL_MS
+        self.watch_period = 1  # seconds between checks
 
     # ---- public
 
@@ -185,6 +203,8 @@ class Client:
             self._set_state(State.STOP if self._stop else State.CLOSED)
 
     def _queue(self, packet: bytes, encrypt: bool) -> None:
+        if packet[0] != IOMsg.PING and packet[0] != IOMsg.PONG:
+            self._sent_since_ack = True
         if encrypt and self._boho is not None and self._boho.is_authorized:
             packet = self._boho.encrypt_session(packet)
             if packet is None:
@@ -218,10 +238,13 @@ class Client:
             self._boho.set_key(self.auth[1])
         self._set_state(State.OPEN)
         parser = cong.Parser(self.max_frame)
-        self._last_rx = opened = _ticks_ms()
+        self._last_rx = self._pong_at = opened = _ticks_ms()
         self._ping_at = 0
+        self._sent_since_ack = False
+        self._writing_since = 0
         hello = [False]
-        tasks = [asyncio.create_task(self._writer(writer)), asyncio.create_task(self._watch(writer, opened, hello))]
+        tasks = [asyncio.create_task(self._writer(writer)),
+                 asyncio.create_task(self._watch(writer, opened, hello, self.watch_period))]
         try:
             while not self._stop and not self._redirect:
                 chunk = await reader.read(1024)
@@ -229,7 +252,6 @@ class Client:
                     raise OSError("closed by server")
                 self.rx += 1
                 self._last_rx = _ticks_ms()
-                self._ping_at = 0
                 for frame in parser.feed(chunk):
                     if frame[:1] == bytes([IOMsg.SERVER_TIME_NONCE]):
                         hello[0] = True
@@ -252,26 +274,39 @@ class Client:
             self._wake.clear()
             data = self._take()
             if data:
+                self._writing_since = _ticks_ms() or 1
                 writer.write(data)
                 await writer.drain()
+                self._writing_since = 0
                 self.tx += 1
 
-    async def _watch(self, writer, opened: int, hello: list) -> None:
-        """No hello in time, or no reply to a PING: the connection is dead. Closing it wakes the reader."""
+    async def _watch(self, writer, opened: int, hello: list, period: float = 1) -> None:
+        """No hello in time, no PONG to a PING, or a write that does not finish: the connection is dead (or
+        dead one way). Closing it wakes the reader."""
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(period)
             now = _ticks_ms()
             dead = None
+            quiet = _ticks_diff(now, self._last_rx) > self.pong_timeout_ms
             if not hello[0] and _ticks_diff(now, opened) > HELLO_TIMEOUT_MS:
                 dead = "no hello from the server"
-            elif self._ping_at and _ticks_diff(now, self._ping_at) > PONG_TIMEOUT_MS:
-                dead = "no reply to ping"
-            elif not self._ping_at and _ticks_diff(now, self._last_rx) > PING_PERIOD_MS:
-                self._ping_at = now
+            elif self._ping_at and _ticks_diff(now, self._ping_at) > self.pong_timeout_ms and (
+                    quiet or _ticks_diff(now, self._ping_at) > self.pong_busy_timeout_ms):
+                dead = "no reply to ping" if quiet else "no PONG although messages keep coming in"
+            elif self._writing_since and _ticks_diff(now, self._writing_since) > self.send_stall_ms:
+                dead = "send stall"
+            elif not self._ping_at and (_ticks_diff(now, self._last_rx) > self.ping_period_ms or (
+                    self._sent_since_ack and _ticks_diff(now, self._pong_at) > self.active_ping_ms)):
+                self._ping_at = now or 1
                 self._queue(bytes([IOMsg.PING]), False)
             if dead:
                 self._error(dead)
-                writer.close()
+                # CPython's close() first sends what is buffered, which a stalled link never does: abort.
+                transport = getattr(writer, "transport", None)
+                if transport is not None:
+                    transport.abort()
+                else:
+                    writer.close()
                 return
 
     # ---- packets
@@ -320,6 +355,11 @@ class Client:
                 self._dispatch(s)
         elif t == IOMsg.PING:
             self._queue(bytes([IOMsg.PONG]), False)
+        elif t == IOMsg.PONG:
+            # Only a PONG answers a PING (see ACTIVE_PING_MS).
+            self._ping_at = 0
+            self._pong_at = _ticks_ms()
+            self._sent_since_ack = False
         elif t == IOMsg.QUOTA and len(packet) >= 5:
             self.max_message_bytes = int.from_bytes(packet[1:5], "little") or None
         elif t == IOMsg.RESPONSE_MBP:

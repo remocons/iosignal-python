@@ -1,4 +1,4 @@
-# example: kind=main; title=iris RGB 조명 (iris.2); pins=LED 4, 버튼 1·2; about=iris 보드의 RGB LED 4개를 앱에서 하나씩 색상·밝기로 제어합니다
+# example: kind=main; title=iris RGB 조명 (iris.2); pins=LED 4, 버튼 1·2; about=iris 보드의 RGB LED 4개를 앱에서 하나씩 색상·밝기로 제어합니다; title_en=iris RGB light (iris.2); pins_en=LED 4, buttons 1·2; about_en=The four RGB LEDs of an iris board, each with its own color and brightness from the apps
 # main.py for the iris board (ESP32-C3, four WS2812 LEDs on GPIO 4, buttons on GPIO 1 and 2): the board
 # becomes an iris.2 device, the same screen and state as the Arduino example iris-rgb. In the apps
 # (remocon.kr, IOSignal Desktop) the card has an on/off switch, an all-LED hue and brightness, and a hue and
@@ -7,8 +7,8 @@
 # Commands (<cid>@): on, off, toggle, h=0..359 and b=0..100 (all four LEDs), h1..h4 and b1..b4 (one LED).
 # Brightness 0 is off; "on" brings back each LED's last brightness.
 # State: on=1;h=30;b=50;h1=30;b1=50;...  h only when the four hues are equal, b is the brightest LED.
-# Wi-Fi: iris boards lose sent packets at full power until the connection stalls; set "Wi-Fi 송신 출력"
-# 8.5 dBm on the USB setup page ("txpower": 8.5 in /iosignal.json). The link applies it when Wi-Fi comes up.
+# Wi-Fi: iris boards lose sent packets at full power until the connection stalls; set the Wi-Fi send power
+# ("Wi-Fi 송신 출력") to 8.5 dBm on the USB setup page ("txpower": 8.5 in /iosignal.json). The link applies it when Wi-Fi comes up.
 # Buttons, polled on a timer like the relay button example (main.py returns at once, the REPL stays free):
 #   button 1 (GPIO 1) turns every LED's hue by HUE_STEP degrees (each press a new color; LEDs keep their
 #   differences), and lights the LEDs if they were off; button 2 (GPIO 2) turns them on or off (on release).

@@ -1,13 +1,13 @@
-# example: kind=run; title=LED 깜박이기; pins=LED 8; about=LED를 열 번 깜박입니다. 기본은 ESP32-C3 SuperMini(GPIO 8)
-# Blinks the board's LED ten times. 중지 (Ctrl-C) stops it at once.
+# example: kind=run; title=LED 깜박이기; pins=LED 8; about=LED를 열 번 깜박입니다. 기본은 ESP32-C3 SuperMini(GPIO 8); title_en=Blink the LED; pins_en=LED 8; about_en=Blinks the LED ten times. Default: ESP32-C3 SuperMini (GPIO 8)
+# Blinks the board's LED ten times. Stop (중지) or Ctrl-C stops it at once.
 #
-# 보드별 기본 LED (LED_PIN, LED_ON):
-#   ESP32-C3 SuperMini        GPIO 8,  LOW에 켜짐 (LED_ON = 0)   ← 기본값
-#   ESP32 DevKit (WROOM-32)   GPIO 2,  HIGH에 켜짐 (LED_ON = 1)
-#   XIAO ESP32-S3             GPIO 21, LOW에 켜짐 (LED_ON = 0)
-#   XIAO ESP32-C3             사용자 LED 없음 (핀에 LED를 달아 쓰세요)
-#   ESP32-C3 DevKitM-1 (GPIO 8), ESP32-S3 DevKitC-1 (GPIO 48, v1.1은 38)은 RGB LED(WS2812)라
-#   켜고 끄기만으로는 안 되고 neopixel 모듈이 필요합니다.
+# The built-in LED by board (LED_PIN, LED_ON):
+#   ESP32-C3 SuperMini        GPIO 8,  on at LOW (LED_ON = 0)    <- the default
+#   ESP32 DevKit (WROOM-32)   GPIO 2,  on at HIGH (LED_ON = 1)
+#   XIAO ESP32-S3             GPIO 21, on at LOW (LED_ON = 0)
+#   XIAO ESP32-C3             no user LED (put an LED on a pin)
+#   ESP32-C3 DevKitM-1 (GPIO 8) and ESP32-S3 DevKitC-1 (GPIO 48, 38 on v1.1) have an RGB LED (WS2812):
+#   it needs the neopixel module, plain on and off does not light it.
 import time
 
 from machine import Pin
