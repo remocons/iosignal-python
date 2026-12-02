@@ -6,9 +6,9 @@
 #
 # Commands (<cid>@): on, off, toggle, h=0..359 and b=0..100 (all four LEDs), h1..h4 and b1..b4 (one LED).
 # Brightness 0 is off; "on" brings back each LED's last brightness.
-# State: on=1;h=30;b=50;h1=30;b1=50;...  h only when the four hues are equal, b is the brightest LED.
-# Wi-Fi: iris boards lose sent packets at full power until the connection stalls; set the Wi-Fi send power
-# ("Wi-Fi 송신 출력") to 8.5 dBm on the USB setup page ("txpower": 8.5 in /iosignal.json). The link applies it when Wi-Fi comes up.
+# State, compact (iris.2 rev 4: the apps read a missing hN as h, a missing bN as b): four alike LEDs send
+#   on=1;h=30;b=50 only. h only when the four hues are equal (else h1..h4); b is the brightest LED, and b1..b4
+#   follow when the levels differ. Still the whole state each time (the broker keeps the last one).
 # Buttons, polled on a timer like the relay button example (main.py returns at once, the REPL stays free):
 #   button 1 (GPIO 1) turns every LED's hue by HUE_STEP degrees (each press a new color; LEDs keep their
 #   differences), and lights the LEDs if they were off; button 2 (GPIO 2) turns them on or off (on release).
@@ -50,12 +50,17 @@ def hue_rgb(h, pct):
 
 
 def state_text():
+    same_hue = hue.count(hue[0]) == COUNT
+    same_level = level.count(level[0]) == COUNT
     parts = ["on=%d" % (1 if any(level) else 0)]
-    if hue.count(hue[0]) == COUNT:
+    if same_hue:
         parts.append("h=%d" % hue[0])
     parts.append("b=%d" % max(level))
     for i in range(COUNT):
-        parts.append("h%d=%d;b%d=%d" % (i + 1, hue[i], i + 1, level[i]))
+        if not same_hue:
+            parts.append("h%d=%d" % (i + 1, hue[i]))
+        if not same_level:
+            parts.append("b%d=%d" % (i + 1, level[i]))
     return ";".join(parts)
 
 

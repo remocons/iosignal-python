@@ -1,7 +1,7 @@
 """REPL key text → key bytes, the same rule as web/replclient.js (``replKeyBytes``).
 
     hex, even length, 32 digits or more   → those bytes (the 64-digit keys made before 2026-11-28)
-    25 Crockford base32 symbols, plain or as 5-5-5-5-5 with "-"   → 16 bytes (125 random bits, the keys made now)
+    25 Crockford base32 symbols, plain (made since 2026-12-02) or as 5-5-5-5-5 with "-" (made 2026-11-28 to 12-01)   → 16 bytes (125 random bits)
     anything else, 10 characters or more  → a passphrase: PBKDF2-HMAC-SHA256(NFC text, "iosignal/repl/v1", 600000), 32 bytes
 
 The board stores only the bytes (hex in /repl.json) and never reads key text, so this module is for computers
@@ -63,7 +63,6 @@ def key_bytes(text) -> bytes:
 
 
 def new_key_text() -> str:
-    """A new random REPL key: 25 base32 symbols in groups of five (125 bits)."""
+    """A new random REPL key: 25 base32 symbols without dashes (125 bits; a double click selects all of it)."""
     n = int.from_bytes(os.urandom(16), "big") & ((1 << 125) - 1)
-    s = "".join(_B32[(n >> (5 * i)) & 31] for i in reversed(range(25)))
-    return "-".join(s[i:i + 5] for i in range(0, 25, 5))
+    return "".join(_B32[(n >> (5 * i)) & 31] for i in reversed(range(25)))

@@ -50,6 +50,11 @@ RECV = 4096          # bytes read per tick
 FS_ACK_EVERY = 4096  # put: ack after this many bytes written
 GET_CHUNK = 1536     # get: bytes per DATA frame
 GET_PER_TICK = 2     # get: frames per tick (keeps the REPL responsive)
+# Bulk pacing (2026-12-02): a get goes at full speed for its first BULK_FREE bytes, then at bulk_rate bytes/s, so
+# small files stay quick and big ones stay under the server's message quota (anonymous: 50/s on io.iosignal.net)
+# without losing pieces, and leave the broker to everyone else. "bulk_rate" in /iosignal.json, 0: no pacing.
+BULK_FREE = 10240
+BULK_RATE = 16384
 PONG_PACKET = bytes([IOMsg.PONG])
 LINKLOG = "/linklog.txt"  # drops and reconnects (off with "linklog": false in /iosignal.json)
 LINKLOG_MAX = 4096
@@ -102,7 +107,7 @@ class Term(io.IOBase):
 
 class ReplLink:
     def __init__(self, url, key, auth=None, period_ms=20, wifi=None, name=None, announce=True, txpower=None,
-                 wifi_mode=None, linklog=True, timer=None):
+                 wifi_mode=None, linklog=True, timer=None, bulk_rate=BULK_RATE):
         if url.startswith("cong://"):
             url = url[7:]
         host, _, port = url.rpartition(":")
@@ -120,6 +125,7 @@ class ReplLink:
         self.tx_seq = self.rx_seq = 0
         self.seen_opens = {}          # cnonce -> unix seconds, for OPEN_MAX_AGE_S
         self.fs = None                # the file being sent or received
+        self.bulk_rate = int(bulk_rate or 0)  # bytes/s of a get past BULK_FREE; 0: as fast as the link goes
         self.wifi = wifi              # (ssid, password): the link brings Wi-Fi up itself; None: someone else does
         self.txpower = txpower        # Wi-Fi send power in dBm, e.g. 8.5; None: the chip's default (the most)
         self.wifi_mode = wifi_mode    # "b" (802.11b only: slow but reaches farther), "bg", "bgn"; None: as is
@@ -338,7 +344,8 @@ class ReplLink:
 
     def _wifi_tune(self, connected=False):
         """Power save off (it delays incoming signals 100-800 ms, as on the Arduino boards) and the send power
-        from the config: small ESP32-C3 boards such as iris lose sent packets at full power until TCP stalls.
+        from the config: near the router small ESP32-C3 boards such as iris can lose sent packets at full power until TCP
+        stalls (a lower power helps there, and hurts far from the router).
         Before connecting also the 802.11 modes from the config (changing them while connected drops Wi-Fi)."""
         if self.wifi_mode and not connected:
             try:
@@ -705,7 +712,8 @@ class ReplLink:
         import gc
         gc.collect()
         info = {"mpy": "%d.%d.%d" % sys.implementation.version[:3], "machine": os.uname().machine,
-                "mem_free": gc.mem_free(), "mode": "timer", "timer": self.timer_id}
+                "mem_free": gc.mem_free(), "mode": "timer", "timer": self.timer_id,
+                "bulk": [BULK_FREE, self.bulk_rate]}
         body = {"v": 2 if b_pub else 1, "cnonce": to_hex(cnonce), "bnonce": to_hex(bnonce), "info": info}
         if b_pub:
             body["b"] = to_hex(b_pub)
@@ -849,6 +857,8 @@ class ReplLink:
         for _ in range(GET_PER_TICK):
             if len(self.tx) > TX_CAP // 2:
                 return
+            if self.bulk_rate and fs["at"] >= BULK_FREE and not self._bulk_ok(fs):
+                return
             chunk = fs["f"].read(GET_CHUNK)
             if not chunk:
                 self.fs = None
@@ -858,6 +868,18 @@ class ReplLink:
             fs["h"].update(chunk)
             self._repl_send(DATA, fs["at"].to_bytes(4, "little") + chunk)
             fs["at"] += len(chunk)
+            if "tk" in fs:
+                fs["tk"] -= len(chunk) * 1000
+
+    def _bulk_ok(self, fs):
+        """Token bucket in byte-milliseconds (small ints only): room for the next chunk at bulk_rate."""
+        now = time.ticks_ms()
+        if "tk" not in fs:
+            fs["tk"], fs["t"] = 0, now
+        cap = 2 * GET_CHUNK * 1000
+        fs["tk"] = min(cap, fs["tk"] + self.bulk_rate * min(time.ticks_diff(now, fs["t"]), 1000))
+        fs["t"] = now
+        return fs["tk"] >= GET_CHUNK * 1000
 
 
 def _now_s():
@@ -882,10 +904,10 @@ def last_timer():
 
 
 def start(url, key, auth=None, period_ms=20, wifi=None, name=None, announce=True, txpower=None, wifi_mode=None,
-          linklog=True, timer=None):
+          linklog=True, timer=None, bulk_rate=BULK_RATE):
     """Starts the link and returns at once; the REPL keeps the main thread. ``key``: the REPL key
     (bytes, 32 recommended). None: no remote REPL (no dupterm, @repl refused), the board can still be a device."""
     global link
     link = ReplLink(url, key, auth, period_ms, wifi, name, announce, txpower, wifi_mode, linklog,
-                    timer).start()
+                    timer, bulk_rate).start()
     return link

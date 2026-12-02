@@ -30,6 +30,18 @@ class MDeviceTest(unittest.TestCase):
                                  (start, cmd))
                 self.assertEqual(changed, want_changed, (start, cmd))
 
+    def test_channel_keys_as_the_shared_cases(self):
+        import json
+        with open(os.path.join(os.path.dirname(__file__), "fixtures", "device-rules.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        for c in cases["channelKey"]["cases"]:
+            self.assertEqual(c["channel"], mdevice._is_channel(c["key"]), c["key"])
+        for c in cases["allCommand"]["cases"]:
+            st = mdevice.State(c["state"])
+            changed = st.apply(c["command"])
+            self.assertEqual((devices.parse_state(st.text()), changed),
+                             ({**c["fields"], "_": devices.format_state(c["fields"])}, c["changed"]), c["state"])
+
     def test_ui_parsed_by_the_rules(self):
         ui = devices.parse_ui(mdevice.format_ui("dimmer.1", "on,off", False, True))
         self.assertEqual((ui.type, ui.ui, ui.has_view, ui.has_panel), ("dimmer.1", "on,off", True, False))

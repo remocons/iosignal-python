@@ -31,6 +31,12 @@ def load_key(path=None) -> bytes:
         return from_hex(f.read().strip())
 
 
+# Bulk pacing (2026-12-02), the same as the board (replpoll) and the web IDE (replclient.js): a transfer goes at
+# full speed for its first BULK_FREE bytes, then at BULK_RATE bytes/s, under the server's message quota.
+BULK_FREE = 10240
+BULK_RATE = 16384
+MISSING_HINT = "; pieces went missing: the server's quota or an unsteady link, try again in a moment"
+
 class FsError(OSError):
     pass
 
@@ -253,11 +259,12 @@ class Files:
         return body
 
     async def put(self, path: str, data: bytes, chunk=1400, window=8192, timeout=30.0, max_frames_per_sec=40,
-                  stall=15.0):
+                  stall=15.0, bulk_free=BULK_FREE, bulk_rate=BULK_RATE):
         """Writes ``data`` to ``path`` on the board; it replaces the file only when size and SHA-256 match.
 
         ``max_frames_per_sec`` paces the data frames below the server's message quota (anonymous: 50/s on
         io.iosignal.net; a frame the server drops makes the board refuse the rest), the same as the web IDE.
+        Past ``bulk_free`` bytes it goes at ``bulk_rate`` bytes/s (bulk pacing, as the board's get and the web IDE).
         The upload stops at once on a quota notice or a refusal from the board, and after ``stall`` seconds
         without an ack; the board then gets an abort and drops its .part file."""
         quota = {}
@@ -283,7 +290,7 @@ class Files:
             await self.request("put", path=path, size=len(data))
             self.acked = 0
             gap = 1.0 / max_frames_per_sec if max_frames_per_sec else 0.0
-            at, nxt = 0, 0.0
+            at, nxt, bulk_at = 0, 0.0, None
             try:
                 while at < len(data):
                     last = self.acked
@@ -300,6 +307,10 @@ class Files:
                     why = failure()
                     if why:
                         raise FsError(why)
+                    if bulk_rate and at >= bulk_free:
+                        if bulk_at is None:
+                            bulk_at = time.monotonic()
+                        nxt = max(nxt, bulk_at + (at - bulk_free) / bulk_rate)
                     now = time.monotonic()
                     if nxt > now:
                         await asyncio.sleep(nxt - now)
@@ -317,13 +328,26 @@ class Files:
         finally:
             self.s.io.off_event("server_signal", on_server)
 
-    async def get(self, path: str, timeout=30.0) -> bytes:
+    async def get(self, path: str, timeout=None, stall=15.0) -> bytes:
+        """Reads ``path`` from the board. A board paces big files (bulk pacing), so the read stops when no piece
+        arrives for ``stall`` seconds; ``timeout`` (optional) still caps the whole read."""
         self.incoming, self.end = {}, None
         res = await self.request("get", path=path)
-        await self.s.wait(lambda: self.end is not None, timeout)
+        start = time.monotonic()
+
+        def have():
+            return sum(len(v) for v in self.incoming.values())
+        while self.end is None:
+            before = have()
+            wait = stall if timeout is None else min(stall, max(0.0, start + timeout - time.monotonic()))
+            try:
+                await self.s.wait(lambda: self.end is not None or have() != before, wait)
+            except TimeoutError:
+                raise FsError("get %s: nothing arrived for %g s (%d of %d bytes)%s" % (
+                    path, wait, have(), res["size"], MISSING_HINT if have() else "")) from None
         data = b"".join(self.incoming[k] for k in sorted(self.incoming))
         if len(data) != res["size"] or hashlib.sha256(data).hexdigest() != self.end["sha256"]:
-            raise FsError("get %s: size or SHA-256 differs" % path)
+            raise FsError("get %s: size or SHA-256 differs (%d of %d bytes)%s" % (path, len(data), res["size"], MISSING_HINT))
         return data
 
     async def ls(self, path="/"):

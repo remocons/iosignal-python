@@ -39,6 +39,7 @@ CASES = [
     ("on=0;level=50", "level=70", "on=0;level=70", True), ("on=0", " level = 9 ", "on=0;level=9", True),
     ("r1=0;r2=1;name=x", "all=1", "r1=1;r2=1;name=x", True), ("r1=0;r2=1", "all=0", "r1=0;r2=0", True),
     ("r1=0", "all=2", "r1=0", False), ("on=1", "all=1", "on=1", False), ("s1=1;S2=0", "all=0", "s1=0;S2=0", True),
+    ("h1=0;b1=1;r1=0", "all=1", "h1=0;b1=1;r1=1", True), ("led1=0;led2=1", "all=1", "led1=0;led2=1", False),
     ("on=0", "beep", "on=0;last=beep", True), ("on=0", "9x=1", "on=0", False), ("on=0", "a=b;c", "on=0", False),
     ("on=0", "x" * 40, "on=0;last=" + "x" * 32, True), ("", "=1", "", False),
 ]

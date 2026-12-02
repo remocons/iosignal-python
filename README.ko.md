@@ -137,16 +137,16 @@ lamp.set(on="1")   # 내 코드에서 바꿔도 앱에 바로 보임
 
 ### 작은 보드의 Wi-Fi
 
-- `/iosignal.json`의 `"txpower": 8.5`는 Wi-Fi 송신 출력(dBm)입니다. 작은 ESP32-C3 보드(iris, C3 SuperMini 등)는 최대 출력에서 보낸 패킷을 잃어 연결이 멈춥니다. 공유기 가까이에서는 8.5로 해결되고, 먼 방에서는 11, 15로 올립니다. Wi-Fi 절전은 항상 끕니다.
-- `"wifi_mode": "b"`는 802.11b만 씁니다. 느리지만 훨씬 약한 신호에서도 버팁니다. 공유기가 802.11b를 허용해야 합니다.
+- `"wifi_mode": "b"`는 802.11b만 씁니다. 약한 신호에서 버티지만 느려서, 큰 파일을 보내는 동안 송신이 멈춰 끊기기 쉽습니다(같은 자리에서 b는 100 kB 16번 중 1번 끊김, 기본 b/g/n은 22번 모두 성공). 신호가 웬만하면 기본(b/g/n, 항목을 빼면 됨)이 낫습니다. 공유기가 802.11b를 허용해야 합니다.
 - 보내기가 멈추면(핑에 PONG이 없거나 10초 동안 한 바이트도 못 보냄) 명령이 계속 들어오는 중에도 링크가 스스로 다시 연결합니다. 끊김과 재연결은 UTC 시각, 이유, 신호 세기와 함께 `/linklog.txt`에 남습니다(약 4 KB 유지, `"linklog": false`로 끔).
+- 10 kB가 넘는 파일은 처음 10 kB 뒤로 초당 16 kB로 주고받습니다(보드의 `"bulk_rate"`, 웹 IDE와 `iosignal-repl`도 같음). 서버 전송 한도에 걸려 조각이 빠지지 않게 하고 다른 접속에 지장을 주지 않기 위해서입니다. 작은 파일은 그대로 빠르게 갑니다. `"bulk_rate": 0`이면 늦추지 않습니다.
 
 ### 원격 REPL `iosignal-repl`
 
 REPL 키가 있는 보드는 어디서나 IOSignal을 거쳐 `mpremote`처럼 다룰 수 있습니다. 세션은 REPL 키와 일회용 X25519 키로 봉하므로(forward secrecy) 브로커는 봉한 바이트만 전달합니다.
 
 ```sh
-# REPL 키(XXXXX-XXXXX-XXXXX-XXXXX-XXXXX, 예전 64자리 hex, 또는 10자 이상 비밀 문구): 묻는 칸에 붙여 넣거나(화면에 안 보임), export REPL_KEY=<키>, -k <키>, 또는 키 파일 ~/.iosignal/repl-<보드>.key
+# REPL 키(XXXXXXXXXXXXXXXXXXXXXXXXX, 예전 64자리 hex, 또는 10자 이상 비밀 문구): 묻는 칸에 붙여 넣거나(화면에 안 보임), export REPL_KEY=<키>, -k <키>, 또는 키 파일 ~/.iosignal/repl-<보드>.key
 iosignal-repl find                    # 같은 네트워크의 보드
 iosignal-repl repl                    # 대화형 (Ctrl-] 나가기, Ctrl-C는 보드로)
 iosignal-repl exec "print(1+1)"       # 출력이 오는 대로, 예외면 종료 코드 1
