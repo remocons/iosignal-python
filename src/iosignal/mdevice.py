@@ -58,11 +58,8 @@ def _key_ok(k):
 
 
 def _is_channel(k):
-    """Lowercase letters then digits: r1, s8."""
-    i = 0
-    while i < len(k) and "a" <= k[i] <= "z":
-        i += 1
-    return 0 < i < len(k) and k[i:].isdigit()
+    """A channel key for all=0|1: r or s and one or two digits (r1, s8; devices.is_channel_key)."""
+    return 2 <= len(k) <= 3 and k[0] in "rs" and all("0" <= c <= "9" for c in k[1:])
 
 
 def clean(text):

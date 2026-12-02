@@ -1,6 +1,6 @@
 {
-  "about": "Cases every implementation of the IOSignal device rules must answer the same way (JavaScript, Kotlin, C++). Inputs are the values a device sends; expected results follow shared/discovery.js and shared/state.js.",
-  "rev": 1,
+  "about": "Cases every implementation of the IOSignal device rules must answer the same way (JavaScript, Kotlin, C++, Python). Inputs are the values a device sends; expected results follow shared/discovery.js, shared/state.js and shared/simulate.js.",
+  "rev": 3,
   "name": {
     "about": "parseName($name): split at the first \":\"; trim both parts; line breaks become spaces.",
     "cases": [
@@ -364,6 +364,301 @@
       {
         "input": "  ",
         "fields": {}
+      }
+    ]
+  },
+  "channelKey": {
+    "about": "isChannelKey(key): the keys all=1 and all=0 change are named by the rule, a relay r<digits> or a switch s<digits> with one or two digits (^[rs][0-9]{1,2}$, since 2026-11-29). Other keys are not channels, even when they hold 0 or 1 (brightness b1, hue h1, led1).",
+    "cases": [
+      {
+        "key": "r1",
+        "channel": true
+      },
+      {
+        "key": "r4",
+        "channel": true
+      },
+      {
+        "key": "s8",
+        "channel": true
+      },
+      {
+        "key": "r10",
+        "channel": true
+      },
+      {
+        "key": "s99",
+        "channel": true
+      },
+      {
+        "key": "r0",
+        "channel": true
+      },
+      {
+        "key": "r100",
+        "channel": false
+      },
+      {
+        "key": "R1",
+        "channel": false
+      },
+      {
+        "key": "S2",
+        "channel": false
+      },
+      {
+        "key": "led1",
+        "channel": false
+      },
+      {
+        "key": "b1",
+        "channel": false
+      },
+      {
+        "key": "h1",
+        "channel": false
+      },
+      {
+        "key": "c1",
+        "channel": false
+      },
+      {
+        "key": "r",
+        "channel": false
+      },
+      {
+        "key": "s",
+        "channel": false
+      },
+      {
+        "key": "r1a",
+        "channel": false
+      },
+      {
+        "key": "rs1",
+        "channel": false
+      },
+      {
+        "key": "on",
+        "channel": false
+      },
+      {
+        "key": "all",
+        "channel": false
+      },
+      {
+        "key": "",
+        "channel": false
+      }
+    ]
+  },
+  "allCommand": {
+    "about": "applyCommand(state, \"all=N\"): sets every channel key (channelKey) whose value is 0 or 1 to N; N must be 0 or 1. Other keys stay as they are. changed is false when nothing changes: no channel key, N not 0 or 1, or every channel already N (the device still answers with its $state).",
+    "cases": [
+      {
+        "state": "r1=0;r2=1;level=70",
+        "command": "all=1",
+        "fields": {
+          "r1": "1",
+          "r2": "1",
+          "level": "70"
+        },
+        "changed": true
+      },
+      {
+        "state": "s1=1;s2=1",
+        "command": "all=0",
+        "fields": {
+          "s1": "0",
+          "s2": "0"
+        },
+        "changed": true
+      },
+      {
+        "state": "on=1;s1=1;b1=1;c1=#ff0000;s2=0;b2=0;c2=#00ff00",
+        "command": "all=0",
+        "fields": {
+          "on": "1",
+          "s1": "0",
+          "b1": "1",
+          "c1": "#ff0000",
+          "s2": "0",
+          "b2": "0",
+          "c2": "#00ff00"
+        },
+        "changed": true
+      },
+      {
+        "state": "on=1;h=30;b=50;h1=0;b1=1;h2=30;b2=50",
+        "command": "all=0",
+        "fields": {
+          "on": "1",
+          "h": "30",
+          "b": "50",
+          "h1": "0",
+          "b1": "1",
+          "h2": "30",
+          "b2": "50"
+        },
+        "changed": false
+      },
+      {
+        "state": "led1=0;led2=1",
+        "command": "all=1",
+        "fields": {
+          "led1": "0",
+          "led2": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "on=0;level=50",
+        "command": "all=1",
+        "fields": {
+          "on": "0",
+          "level": "50"
+        },
+        "changed": false
+      },
+      {
+        "state": "r1=0;r2=x;s3=1",
+        "command": "all=1",
+        "fields": {
+          "r1": "1",
+          "r2": "x",
+          "s3": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=0;r100=0",
+        "command": "all=1",
+        "fields": {
+          "r1": "1",
+          "r100": "0"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=1;r2=1",
+        "command": "all=1",
+        "fields": {
+          "r1": "1",
+          "r2": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "r1=0;r2=1",
+        "command": "all=2",
+        "fields": {
+          "r1": "0",
+          "r2": "1"
+        },
+        "changed": false
+      }
+    ]
+  },
+  "fillState": {
+    "about": "Compact state (2026-12-02): a widget with \"fallback\" reads that key when the state leaves its own key out (one step, no chain). Schema implementations only (JS schema.js fillState, Kotlin Schema.fill); boards and Python do not draw screens. schema is a screen with fallback keys; fields is the state the widgets see (without the raw '_' text).",
+    "schema": {
+      "schema": 1,
+      "controls": [
+        {
+          "widget": "slider",
+          "key": "h",
+          "min": 0,
+          "max": 359,
+          "cmd": "h={v}"
+        },
+        {
+          "widget": "slider",
+          "key": "b",
+          "cmd": "b={v}"
+        },
+        {
+          "widget": "section",
+          "label": "LED",
+          "children": [
+            {
+              "widget": "slider",
+              "key": "h1",
+              "fallback": "h",
+              "min": 0,
+              "max": 359,
+              "cmd": "h1={v}"
+            },
+            {
+              "widget": "slider",
+              "key": "b1",
+              "fallback": "b",
+              "cmd": "b1={v}"
+            },
+            {
+              "widget": "slider",
+              "key": "h2",
+              "fallback": "h",
+              "min": 0,
+              "max": 359,
+              "cmd": "h2={v}"
+            },
+            {
+              "widget": "slider",
+              "key": "b2",
+              "fallback": "b",
+              "cmd": "b2={v}"
+            }
+          ]
+        }
+      ]
+    },
+    "cases": [
+      {
+        "state": "on=1;h=30;b=50",
+        "fields": {
+          "on": "1",
+          "h": "30",
+          "b": "50",
+          "h1": "30",
+          "b1": "50",
+          "h2": "30",
+          "b2": "50"
+        }
+      },
+      {
+        "state": "on=1;h=30;b=80;b1=80;b2=0",
+        "fields": {
+          "on": "1",
+          "h": "30",
+          "b": "80",
+          "b1": "80",
+          "b2": "0",
+          "h1": "30",
+          "h2": "30"
+        }
+      },
+      {
+        "state": "on=1;b=50;h1=10;h2=200",
+        "fields": {
+          "on": "1",
+          "b": "50",
+          "h1": "10",
+          "h2": "200",
+          "b1": "50",
+          "b2": "50"
+        }
+      },
+      {
+        "state": "on=0",
+        "fields": {
+          "on": "0"
+        }
+      },
+      {
+        "state": "h1=5",
+        "fields": {
+          "h1": "5"
+        }
       }
     ]
   }

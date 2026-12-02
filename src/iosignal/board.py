@@ -7,8 +7,7 @@ Returns at once (the REPL stays free; nothing blocks the boot); Wi-Fi, clock and
 link's timer callback, and come back by themselves when lost. Files on the board:
 
     /iosignal.json  {"server": "cong://io.iosignal.net:55488", "id": "mydev01", "name": "작업대 ESP32:실험실",
-                     "repl": true, "device": {"type": "relay4.1", "pins": [16, 17, 18, 19], "invert": true},
-                     "txpower": 8.5}
+                     "repl": true, "device": {"type": "relay4.1", "pins": [16, 17, 18, 19], "invert": true}}
     /device.json    {"key": "<device key>"}          login key of "id" (tools/mpy_board_setup.py, never printed)
     /wifi.json      {"ssid": "...", "password": "..."}  (tools/mpy_wifi_setup.py)
     /repl.json      {"key": "<hex, 32+ digits>"}      REPL key bytes (tools/mpy_repl_key.py, web setup); no key: no remote REPL
@@ -17,11 +16,12 @@ link's timer callback, and come back by themselves when lost. Files on the board
 relay4.1 (4 pins), switch2.1/3.1/4.1/8.1 (2/3/4/8 pins); "invert" for outputs that are on at LOW (relay
 modules). A main.py that calls board.device() itself replaces it.
 
-"txpower" (optional): Wi-Fi send power in dBm. Small ESP32-C3 boards (iris) lose sent packets at full power
-until TCP stalls; 8.5 fixes it. Wi-Fi power save is always off.
+Wi-Fi power save is always off.
 "timer" (optional): the hardware timer number the link runs on; default the highest the chip has (ESP32,
 S3: 3; C3, C6: 1), so user code can take Timer(0). Never give user code the same number.
 "wifi_mode" (optional): "b" for 802.11b only (slower, but holds on a much weaker signal: a far room), "bg", "bgn".
+"bulk_rate" (optional): bytes/s for a file read past its first 10 KB (default 16384, 0: no pacing). Keeps big
+transfers under the server's message quota without losing pieces; small files go at full speed.
 /linklog.txt: every drop and reconnect with UTC time and the Wi-Fi signal, kept near 4 KB ("linklog": false: off).
 
 Without "id" the board connects anonymously (its CID changes every time; only for trying things out).
@@ -73,7 +73,8 @@ def start(config="/iosignal.json"):
     link = replpoll.start(cfg["server"], key, auth,
                           wifi=(wifi["ssid"], wifi["password"]) if wifi else None,
                           name=cfg.get("name"), txpower=cfg.get("txpower"), wifi_mode=cfg.get("wifi_mode"),
-                          linklog=cfg.get("linklog", True), timer=cfg.get("timer"))
+                          linklog=cfg.get("linklog", True), timer=cfg.get("timer"),
+                          bulk_rate=cfg.get("bulk_rate", replpoll.BULK_RATE))
     _name = cfg.get("name")
     del key, device, repl, wifi
     if cfg.get("device"):

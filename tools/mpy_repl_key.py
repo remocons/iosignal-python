@@ -2,7 +2,7 @@
 
     .venv/bin/python tools/mpy_repl_key.py /dev/cu.usbserial-3110 ~/.iosignal/repl-mpdev5.key
 
-The key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX, 125 random bits, src/iosignal/replkey.py) is written to the host file
+The key (XXXXXXXXXXXXXXXXXXXXXXXXX, 125 random bits, src/iosignal/replkey.py) is written to the host file
 with mode 0600, and its bytes as hex to the board through a private temporary file that is deleted right after
 the copy. The web IDE and iosignal-repl take the text as it is. It is never printed and never sent through a server.
 The board turns the remote REPL on only when /repl.json has a key.

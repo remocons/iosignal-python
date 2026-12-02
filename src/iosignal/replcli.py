@@ -11,7 +11,7 @@
 
 Options and environment:
     -s/--server URL   IOSIGNAL_SERVER   default wss://io.iosignal.net/ws
-    -k/--key KEY      REPL_KEY          the REPL key: hex, XXXXX-XXXXX-XXXXX-XXXXX-XXXXX or a passphrase (or a file that holds it)
+    -k/--key KEY      REPL_KEY          the REPL key: hex, XXXXXXXXXXXXXXXXXXXXXXXXX or a passphrase (or a file that holds it)
                       REPL_KEY_FILE     a key file; default ~/.iosignal/repl-<board>.key
     -b/--board CID    IOSIGNAL_BOARD    default: the only micropython.1 board found on this network
 
@@ -264,7 +264,7 @@ async def cmd_files(io, args):
             sys.stdout.buffer.write(await f.get(args.path))
             sys.stdout.flush()
         elif args.cmd == "get":
-            data = await f.get(args.path, timeout=300)
+            data = await f.get(args.path)  # stops only when the board stops sending (bulk pacing)
             local = args.local or os.path.basename(args.path)
             with open(local, "wb") as out:
                 out.write(data)
@@ -416,7 +416,7 @@ def parser():
     p = argparse.ArgumentParser(prog="iosignal-repl", description=__doc__.splitlines()[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     p.add_argument("-s", "--server", default=os.environ.get("IOSIGNAL_SERVER", DEFAULT_SERVER))
-    p.add_argument("-k", "--key", default=None, help="REPL key (hex, XXXXX-XXXXX-..., or a passphrase), or a file holding it")
+    p.add_argument("-k", "--key", default=None, help="REPL key (hex, 25 base32 symbols, or a passphrase), or a file holding it")
     p.add_argument("-b", "--board", default=os.environ.get("IOSIGNAL_BOARD"), help="board CID")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("find")

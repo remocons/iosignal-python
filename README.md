@@ -137,16 +137,16 @@ lamp.set(on="1")   # changes from your own code show in the apps at once
 
 ### Wi-Fi on small boards
 
-- `/iosignal.json` `"txpower": 8.5` sets the Wi-Fi send power in dBm. Small ESP32-C3 boards (for example iris, C3 SuperMini) lose sent packets at full power until the connection stalls; 8.5 fixes that near the router, raise it (11, 15) in a far room. Wi-Fi power save is always off.
-- `"wifi_mode": "b"` uses 802.11b only: slower, but it holds on a much weaker signal. The router must allow 802.11b.
+- `"wifi_mode": "b"` uses 802.11b only: it holds on a weaker signal but is slow, so sending stalls more easily during a big transfer (in one spot b dropped 1 of 16 100 kB downloads, the default b/g/n none of 22). When the signal is fair, the default (b/g/n; leave the entry out) is better. The router must allow 802.11b.
 - The link reconnects by itself when its sending stalls (no PONG to a ping, or nothing sent for 10 s), also while commands keep arriving. Every drop and reconnect is written to `/linklog.txt` with the UTC time, the reason and the signal (kept near 4 KB; `"linklog": false` turns it off).
+- Files over 10 kB go at 16 kB/s after their first 10 kB (the board's `"bulk_rate"`; the web IDE and `iosignal-repl` do the same), so no piece is lost to the server's sending limit and other connections are not slowed down. Small files still go at full speed. `"bulk_rate": 0` turns the pacing off.
 
 ### Remote REPL: `iosignal-repl`
 
 A board with a REPL key can be used like `mpremote` from anywhere, through IOSignal. Sessions are sealed with the REPL key and one-time X25519 keys (forward secrecy), so the broker relays only sealed bytes.
 
 ```sh
-# REPL key (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX, an older 64-digit hex key, or a passphrase of 10+ characters): paste it when asked (not shown), or export REPL_KEY=<key>, -k <key>, or a key file ~/.iosignal/repl-<board>.key
+# REPL key (XXXXXXXXXXXXXXXXXXXXXXXXX, an older 64-digit hex key, or a passphrase of 10+ characters): paste it when asked (not shown), or export REPL_KEY=<key>, -k <key>, or a key file ~/.iosignal/repl-<board>.key
 iosignal-repl find                    # boards on the same network
 iosignal-repl repl                    # interactive (Ctrl-] leaves, Ctrl-C goes to the board)
 iosignal-repl exec "print(1+1)"       # streamed output, exit code 1 on an exception

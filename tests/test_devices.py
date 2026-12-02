@@ -63,6 +63,15 @@ class ConformanceTest(unittest.TestCase):
             parsed.pop("_", None)
             self.assertEqual(c["fields"], parsed, c["input"])
 
+    def test_channel_keys_and_all(self):
+        for c in self.cases["channelKey"]["cases"]:
+            self.assertEqual(c["channel"], devices.is_channel_key(c["key"]), c["key"])
+        for c in self.cases["allCommand"]["cases"]:
+            state = parse_state(c["state"])
+            state.pop("_", None)
+            self.assertEqual((c["fields"], c["changed"]), devices.apply_command(state, c["command"]),
+                             (c["state"], c["command"]))
+
 
 class RulesTest(unittest.TestCase):
     def test_apply_command_follows_js(self):

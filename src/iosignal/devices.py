@@ -26,8 +26,8 @@ from .protocol import Signal, State
 
 __all__ = [
     "UNCATEGORIZED", "RAW_STATE", "Name", "Ui", "parse_name", "format_name", "is_extended_ui", "parse_ui",
-    "format_ui", "parse_list", "parse_state", "format_state", "is_truthy", "render_command", "apply_command",
-    "parse_object", "is_group", "Device", "DeviceInfo", "discover", "command",
+    "format_ui", "parse_list", "parse_state", "format_state", "is_truthy", "render_command", "is_channel_key",
+    "apply_command", "parse_object", "is_group", "Device", "DeviceInfo", "discover", "command",
 ]
 
 #: The category of a device whose $name has none.
@@ -39,7 +39,7 @@ NAME_MAX = 128  # what an app reads of $name and $ui at most (the rules recommen
 UI_MAX = 512
 
 _KEY = re.compile(r"^[A-Za-z_][\w-]{0,31}$", re.ASCII)
-_CHANNEL = re.compile(r"^[a-z]+\d+$")
+_CHANNEL = re.compile(r"^[rs][0-9]{1,2}$")
 _LINES = re.compile(r"[\r\n]+")
 
 
@@ -168,10 +168,16 @@ def render_command(template: str, value: Any) -> str:
     return (template or "{v}").replace("{v}", "" if value is None else _plain(value))
 
 
+def is_channel_key(key: str) -> bool:
+    """A key that ``all=0|1`` changes: a relay ``r1``, ``r2``, ... or a switch ``s1``, ``s2``, ... (one or two digits;
+    JS simulate.js isChannelKey, by name since 2026-11-29). Other keys holding 0/1 (``b1``, ``h1``, ``led1``) are not."""
+    return bool(_CHANNEL.fullmatch(key))
+
+
 def apply_command(state: Mapping[str, str], command: str) -> tuple[dict[str, str], bool]:
     """The state after a standard command, and whether it changed (JS simulate.js applyCommand).
 
-    on/off/toggle set ``on``; ``all=0|1`` sets every channel key (lowercase + digits, 0/1 value);
+    on/off/toggle set ``on``; ``all=0|1`` sets every channel key (:func:`is_channel_key`, 0/1 value);
     ``key=value`` sets one key; anything else is kept as ``last``.
     """
     before = {k: v for k, v in state.items() if k != RAW_STATE}
@@ -188,7 +194,7 @@ def apply_command(state: Mapping[str, str], command: str) -> tuple[dict[str, str
         if not _KEY.match(key) or ";" in value:
             return dict(state), False
         if key == "all":
-            channels = [k for k, v in nxt.items() if _CHANNEL.match(k) and v in ("0", "1")]
+            channels = [k for k, v in nxt.items() if is_channel_key(k) and v in ("0", "1")]
             if not channels or value not in ("0", "1"):
                 return dict(state), False
             for k in channels:

@@ -25,11 +25,13 @@ class ReplKeyTest(unittest.TestCase):
         seen = set()
         for _ in range(50):
             text = replkey.new_key_text()
-            self.assertRegex(text, r"^([0-9A-HJKMNP-TV-Z]{5}-){4}[0-9A-HJKMNP-TV-Z]{5}$")
+            self.assertRegex(text, r"^[0-9A-HJKMNP-TV-Z]{25}$")
             self.assertEqual("base32", replkey.kind(text))
             b = replkey.key_bytes(text)
             self.assertEqual(16, len(b))
-            self.assertEqual(b, replkey.key_bytes(text.lower().replace("-", "")))
+            self.assertEqual(b, replkey.key_bytes(text.lower()))
+            grouped = "-".join(text[i:i + 5] for i in range(0, 25, 5))
+            self.assertEqual(b, replkey.key_bytes(grouped), "keys made with dashes still work")
             seen.add(text)
         self.assertEqual(50, len(seen))
 
