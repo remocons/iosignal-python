@@ -120,7 +120,7 @@ import mip
 mip.install("github:remocons/iosignal-python")
 ```
 
-or from a computer: `mpremote mip install github:remocons/iosignal-python`. [tools/mpy_board_setup.py](tools/mpy_board_setup.py) installs precompiled `.mpy` files over USB with the board configuration, and [tools/mpy_wifi_setup.py](tools/mpy_wifi_setup.py) writes the Wi-Fi settings.
+or from a computer: `mpremote mip install github:remocons/iosignal-python`. Both install precompiled `.mpy` files (since 0.3.1). If the board got an older version with `mip`, delete the files in `/lib/iosignal` first: MicroPython would keep running the old `.py` files. If a small ESP32-C3 board stops in the middle of the download, lower its Wi-Fi send power and try again: `network.WLAN(network.STA_IF).config(txpower=15)`. [tools/mpy_board_setup.py](tools/mpy_board_setup.py) installs precompiled `.mpy` files over USB with the board configuration, and [tools/mpy_wifi_setup.py](tools/mpy_wifi_setup.py) writes the Wi-Fi settings.
 
 ### The board as a device
 

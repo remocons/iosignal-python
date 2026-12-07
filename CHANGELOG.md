@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 (2026-12-08)
+
+- Boards: `mip` installs precompiled `.mpy` files (`mpy/`). With the sources of 0.3.0 an ESP32-C3 had no memory left
+  for Wi-Fi after compiling them (`WiFi Out of Memory`) and never came online.
+- A board that got an earlier version with `mip` has `.py` files, which MicroPython takes before `.mpy` files: delete
+  the files in `/lib/iosignal` before installing again. Boards set up over USB (web page, `mpy_board_setup.py`) were
+  not affected.
+
 ## 0.3.0 (2026-12-08)
 
 - Device rules: momentary events on `<cid>@event` (`press=b1;n=17`). `iosignal.devices`: `parse_event`,

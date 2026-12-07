@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "iosignal"
-version = "0.3.0"
+version = "0.3.1"
 description = "IOSignal client for Python: signals, device rules, and remote MicroPython boards"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,4 +36,4 @@ iosignal-repl = "iosignal.replcli:main"
 packages = ["src/iosignal"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "examples", "tools", "README.md", "README.ko.md", "LICENSE", "package.json"]
+include = ["src", "mpy", "tests", "examples", "tools", "README.md", "README.ko.md", "LICENSE", "package.json"]

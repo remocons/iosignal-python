@@ -120,7 +120,7 @@ import mip
 mip.install("github:remocons/iosignal-python")
 ```
 
-컴퓨터에서는 `mpremote mip install github:remocons/iosignal-python`. [tools/mpy_board_setup.py](tools/mpy_board_setup.py)는 USB로 미리 컴파일한 `.mpy`와 보드 설정을 넣고, [tools/mpy_wifi_setup.py](tools/mpy_wifi_setup.py)는 Wi-Fi 설정을 씁니다.
+컴퓨터에서는 `mpremote mip install github:remocons/iosignal-python`. 둘 다 미리 컴파일한 `.mpy`를 설치합니다(0.3.1부터). 전에 `mip`으로 이전 버전을 설치한 보드는 `/lib/iosignal`의 파일을 먼저 지우세요. 그대로 두면 MicroPython이 예전 `.py`를 계속 실행합니다. 작은 ESP32-C3 보드가 받는 도중에 멈추면 Wi-Fi 송신 세기를 낮추고 다시 해 보세요: `network.WLAN(network.STA_IF).config(txpower=15)`. [tools/mpy_board_setup.py](tools/mpy_board_setup.py)는 USB로 미리 컴파일한 `.mpy`와 보드 설정을 넣고, [tools/mpy_wifi_setup.py](tools/mpy_wifi_setup.py)는 Wi-Fi 설정을 씁니다.
 
 ### 보드를 장치로
 
