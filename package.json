@@ -5,50 +5,50 @@
       "github:remocons/iosignal-python/src/iosignal/__init__.py"
     ],
     [
-      "iosignal/mbp.py",
-      "github:remocons/iosignal-python/src/iosignal/mbp.py"
+      "iosignal/mbp.mpy",
+      "github:remocons/iosignal-python/mpy/mbp.mpy"
     ],
     [
-      "iosignal/protocol.py",
-      "github:remocons/iosignal-python/src/iosignal/protocol.py"
+      "iosignal/protocol.mpy",
+      "github:remocons/iosignal-python/mpy/protocol.mpy"
     ],
     [
-      "iosignal/ascon.py",
-      "github:remocons/iosignal-python/src/iosignal/ascon.py"
+      "iosignal/ascon.mpy",
+      "github:remocons/iosignal-python/mpy/ascon.mpy"
     ],
     [
       "iosignal/ascon_fast.py",
       "github:remocons/iosignal-python/src/iosignal/ascon_fast.py"
     ],
     [
-      "iosignal/boho.py",
-      "github:remocons/iosignal-python/src/iosignal/boho.py"
+      "iosignal/boho.mpy",
+      "github:remocons/iosignal-python/mpy/boho.mpy"
     ],
     [
-      "iosignal/cong.py",
-      "github:remocons/iosignal-python/src/iosignal/cong.py"
+      "iosignal/cong.mpy",
+      "github:remocons/iosignal-python/mpy/cong.mpy"
     ],
     [
-      "iosignal/replproto.py",
-      "github:remocons/iosignal-python/src/iosignal/replproto.py"
+      "iosignal/replproto.mpy",
+      "github:remocons/iosignal-python/mpy/replproto.mpy"
     ],
     [
-      "iosignal/replpoll.py",
-      "github:remocons/iosignal-python/src/iosignal/replpoll.py"
+      "iosignal/replpoll.mpy",
+      "github:remocons/iosignal-python/mpy/replpoll.mpy"
     ],
     [
-      "iosignal/board.py",
-      "github:remocons/iosignal-python/src/iosignal/board.py"
+      "iosignal/board.mpy",
+      "github:remocons/iosignal-python/mpy/board.mpy"
     ],
     [
-      "iosignal/mdevice.py",
-      "github:remocons/iosignal-python/src/iosignal/mdevice.py"
+      "iosignal/mdevice.mpy",
+      "github:remocons/iosignal-python/mpy/mdevice.mpy"
     ],
     [
-      "iosignal/x25519.py",
-      "github:remocons/iosignal-python/src/iosignal/x25519.py"
+      "iosignal/x25519.mpy",
+      "github:remocons/iosignal-python/mpy/x25519.mpy"
     ]
   ],
   "deps": [],
-  "version": "0.3.0"
+  "version": "0.3.1"
 }

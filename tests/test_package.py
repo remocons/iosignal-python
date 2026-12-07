@@ -1,4 +1,5 @@
 # The MicroPython install list (mip package.json) must hold the board modules that tools/build_web_pkg.py builds.
+import hashlib
 import json
 import os
 import re
@@ -19,9 +20,19 @@ class MipPackageTest(unittest.TestCase):
             pkg = json.load(f)
         names = ["__init__", *modules]
         self.assertEqual([[f"iosignal/{m}.py", f"github:remocons/iosignal-python/src/iosignal/{m}.py"]
+                          if m in ("__init__", "ascon_fast") else
+                          [f"iosignal/{m}.mpy", f"github:remocons/iosignal-python/mpy/{m}.mpy"]
                           for m in names], pkg["urls"])
-        for m in names:
-            self.assertTrue(os.path.exists(os.path.join(ROOT, "src", "iosignal", m + ".py")), m)
+        for _, url in pkg["urls"]:
+            self.assertTrue(os.path.exists(os.path.join(ROOT, *url.split("/")[2:])), url)
+
+    def test_mpy_is_fresh(self):
+        with open(os.path.join(ROOT, "mpy", "sources.json"), encoding="utf-8") as f:
+            sources = json.load(f)
+        for m, digest in sources.items():
+            with open(os.path.join(ROOT, "src", "iosignal", m + ".py"), "rb") as f:
+                self.assertEqual(digest, hashlib.sha256(f.read()).hexdigest(),
+                                 f"{m}.py changed: run python3 tools/build_mpy.py")
 
 
 class VersionTest(unittest.TestCase):

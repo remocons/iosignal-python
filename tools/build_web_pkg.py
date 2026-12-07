@@ -93,7 +93,8 @@ def main() -> int:
             shutil.copy(os.path.join(SRC, m + ".py"), os.path.join(OUT, m + ".py"))
             names.append(m + ".py")
             continue
-        subprocess.run(["mpy-cross", "-o", os.path.join(OUT, m + ".mpy"), os.path.join(SRC, m + ".py")], check=True)
+        subprocess.run(["mpy-cross", "-s", "iosignal/%s.py" % m, "-o", os.path.join(OUT, m + ".mpy"),
+                        os.path.join(SRC, m + ".py")], check=True)
         names.append(m + ".mpy")
     whole = hashlib.sha256()
     for name in names:
