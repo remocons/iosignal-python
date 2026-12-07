@@ -36,6 +36,7 @@ check(s.text(), "on=1;level=70;color=#ff0000", "parse")
 CASES = [
     ("on=0", "on", "on=1", True), ("on=1", "on", "on=1", False), ("on=1", "off", "on=0", True),
     ("on=1", "toggle", "on=0", True), ("level=5", "toggle", "level=5;on=1", True),
+    ("r1=0", "toggle", "r1=1", True), ("r1=1;t=3", "off", "r1=0;t=3", True), ("r1=0;r2=1", "toggle", "r1=0;r2=1", False),
     ("on=0;level=50", "level=70", "on=0;level=70", True), ("on=0", " level = 9 ", "on=0;level=9", True),
     ("r1=0;r2=1;name=x", "all=1", "r1=1;r2=1;name=x", True), ("r1=0;r2=1", "all=0", "r1=0;r2=0", True),
     ("r1=0", "all=2", "r1=0", False), ("on=1", "all=1", "on=1", False), ("s1=1;S2=0", "all=0", "s1=0;S2=0", True),
@@ -54,8 +55,15 @@ sent = []
 
 
 class FakeLink:
+    ready = True
+
     def device_publish(self, tag, text):
         sent.append((tag, text))
+
+    def device_event(self, text):
+        if self.ready:
+            sent.append(("@event", text))
+        return self.ready
 
 
 def handler(cmd, dev):
@@ -127,4 +135,40 @@ try:
     raise AssertionError("bad value accepted")
 except ValueError:
     ok += 1
+
+# momentary events: <cid>@event, "name" or "name=value" and ;n=<0..255>
+check(mdevice.format_ui("switch2.1", event=True), "t=switch2.1;e=1;r=1", "ui e=1")
+check(mdevice.format_ui("", "a,b", True, True, False, True), "t=micropython.1;p=1;v=1;b=a,b;e=1", "ui e=1 after b")
+check(mdevice.format_event("press", "b1", 17), "press=b1;n=17", "event text")
+check(mdevice.format_event("motion", "", 3), "motion;n=3", "event name only")
+check(mdevice.format_event("ring"), "ring", "event without a number")
+check(mdevice.format_event("a", "x=y", 256), "a=x=y;n=0", "event: = in the value, n modulo 256")
+check(mdevice.format_event("press", True, 1), "press=true;n=1", "event bool")
+check(mdevice.format_event("level", 70, 2), "level=70;n=2", "event number value")
+check(mdevice.format_event("a", "한" * 7, 0), "a=" + "한" * 7 + ";n=0", "event value 21 bytes")
+for bad in ("", "Press", "a b", "a-b", "x" * 16, "한", None, 5):
+    check(mdevice.format_event(bad, "v", 0), "", "bad event name %r" % (bad,))
+for bad in ("a;b", "a\nb", "a\x00", "\x7f", "x" * 24, "한" * 8):
+    check(mdevice.format_event("press", bad, 0), "", "bad event value %r" % (bad,))
+
+quiet = mdevice.Device("x", type="switch2.1", state="s1=0")
+quiet.link = FakeLink()
+check((quiet.ui(), quiet.event("press")), ("t=switch2.1;r=1", False), "no events=True: no e=1, nothing sent")
+btn = mdevice.Device("버튼:현관", type="switch2.1", state="s1=0;s2=0", events=True)
+check(btn.ui(), "t=switch2.1;e=1;r=1", "device ui e=1")
+check(btn.event("press", "b1"), False, "event without a link")
+btn.link = FakeLink()
+n = len(sent)
+check((btn.event("press", "b1"), btn.event("motion")), (True, True), "events sent")
+check(sent[n:], [("@event", "press=b1;n=0"), ("@event", "motion;n=1")], "event texts")
+check((btn.event("Press"), btn.event("press", "a;b"), btn.event("press", "x" * 24)), (False, False, False), "bad events")
+check((len(sent) - n, btn.event_n, btn.state.text()), (2, 2, "s1=0;s2=0"), "bad events: nothing sent, state untouched")
+btn.link.ready = False
+check((btn.event("press"), btn.event_n), (False, 2), "offline: not sent, number kept")
+btn.link.ready = True
+btn.event_n = 255
+btn.event("press")
+btn.event("press")
+check([t for _, t in sent[-2:]], ["press;n=255", "press;n=0"], "event number wraps")
+
 print("mdevice: %d checks ok" % ok)

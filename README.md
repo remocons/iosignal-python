@@ -61,9 +61,13 @@ asyncio.run(main())
 
 - Sending (`signal`, `subscribe`, `unsubscribe`, `iam`) is synchronous and returns False without a connection.
 - Handlers are functions or coroutines and receive a `Signal` (`tag`, `type`, `data`, `text`, `args`, `is_direct`).
-- Events: `state`, `ready`, `message`, `direct`, `server_signal`, `iam`, `pong`, `over_size`, `error`.
+- Events: `state`, `ready`, `message`, `direct`, `server_signal`, `iam`, `pong`, `over_size`, `rx_skipped`, `error`.
 - Subscriptions are remembered and sent again after a reconnect. A logged-in `ws://` connection is encrypted with Boho (Ascon).
 - `await io.call(target, topic, *args)` calls a server service (`RpcError` on failure).
+- `await io.deliver(tag, *values)` is `signal()` with the server's answer: the number of connections the message was handed to (1 for `cid@topic`, the subscribers reached for a channel; not that a device acted on it). It raises `DeliverError` with `code` `NO_TARGET` (that CID is not online), `NO_SUBSCRIBER`, `TOO_BIG`, `RATE_LIMITED`, `DENIED`, `BAD_TAG`, `TIMEOUT`, `CONNECTION_CLOSED` or `UNSUPPORTED` (the server does not have it).
+- `room = io.presence("room", handler)` tells who is on a channel: it follows `<channel>$who` (not the channel itself) and keeps the CIDs subscribed to the channel in `room.members` (a set), with `room.count` and `room.complete`. The handler gets every change: `change.members`, `change.joined`, `change.left` (the CIDs of this change), `change.count`, `change.complete`. `complete` is False until a list came and when the server only tells the number (more members than it lists). A reconnect brings the list again; `room.stop()` ends it. It needs a server with presence (iosignal 10.16.0 or later).
+- A direct signal (`@topic`) carries its sender's CID in `signal.from_cid` when the server tells it (None otherwise). Inside its handlers `io.from_cid` reads the same: in a function while it runs, in a coroutine handler after its awaits too. Outside a handler, and for signals taken from a queue, use `signal.from_cid`.
+- Capabilities: the client asks for `io.want_caps` (`iosignal.Caps` bits, default `SIGNAL_RESULT | SENDER | RX_SKIP_NOTICE | RESUME`) when it connects; `io.caps` and `io.can("SIGNAL_RESULT")` tell what the server agreed to. An older server agrees to none and everything else works as before; `want_caps = 0` sends the CID request of older clients. The `rx_skipped(size)` event says the server did not send a message larger than this connection's receive limit. The MicroPython board side does not have these.
 - `await io.ping_server(timeout=3.0)` returns the round trip in milliseconds. It raises `PingError` with `code` `NOT_READY`, `BUSY` (one at a time), `TIMEOUT`, `CONNECTION_CLOSED` or `INVALID_ARGUMENT`.
 
 ### Values and payload types (as JS `signal()`)
@@ -97,7 +101,11 @@ with IOSignal("wss://io.iosignal.net/ws") as io:
     io.command(d, "toggle")
 ```
 
-A `Device` answers `#search`, announces `$panel`, `$view`, `$name`, `$ui`, `$state` and `#notify` in that order, and answers every command with `$state`. `on_command(cmd, device)` returning True means it handled the command; otherwise the standard commands apply (`on`, `off`, `toggle`, `all=`, `key=value`). Examples: [examples/virtual_lamp.py](examples/virtual_lamp.py), [examples/virtual_home.py](examples/virtual_home.py) (five devices, `--minutes` to stop).
+A `Device` answers `#search`, announces `$panel`, `$view`, `$name`, `$ui`, `$state` and `#notify` in that order, and answers every command with `$state`. `on_command(cmd, device)` returning True means it handled the command; otherwise the standard commands apply (`on`, `off`, `toggle`, `all=`, `key=value`). `Device(..., events=True)` sends momentary events with `device.event("press", "b1")` (`<cid>@event`, `press=b1;n=17`).
+
+To know at once whether a device is there: `ok = await devices.deliver_command(io, d, "toggle")` (blocking client: `io.deliver_command(d, "toggle")`). True: the server handed the command to the device. False: no such CID is online (a device whose delivery policy refuses the sender looks the same). None: nothing to tell (the server has no `SIGNAL_RESULT` and the command went as a plain signal, or a group, whose shared state was written). Other failures raise `DeliverError`. The device still answers with its `$state`.
+
+Examples: [examples/virtual_lamp.py](examples/virtual_lamp.py), [examples/virtual_home.py](examples/virtual_home.py) (five devices, `--minutes` to stop), [examples/event_button.py](examples/event_button.py) (a button that sends events), [examples/event_listen.py](examples/event_listen.py) (prints the events of the devices around and can send a command on one).
 
 ## MicroPython boards
 
@@ -127,19 +135,20 @@ lamp = iosignal.board.device(type="light.1", state="on=0",
 lamp.set(on="1")   # changes from your own code show in the apps at once
 ```
 
-- One board is one CID and one device. Options: `name`, `type`, `state` (`"on=0;level=50"`, key order kept), `buttons`, `panel`, `view`, `on_command(cmd, device)`, `on_change(device)`.
+- One board is one CID and one device. Options: `name`, `type`, `state` (`"on=0;level=50"`, key order kept), `buttons`, `panel`, `view`, `on_command(cmd, device)`, `on_change(device)`, `events=True`.
+- Momentary events (a button press, motion): with `events=True` the `$ui` carries `e=1`, and `btn.event("press", "b1")` sends `press=b1;n=17` on `<cid>@event` (not retained; the number goes up with every event, 0 to 255). The name is 1 to 15 lowercase letters and digits; the value is at most 23 bytes without `;` and control characters. It returns False when nothing was sent (not online, no `events=True`, a bad name or value). An event does not change the state.
 - Callbacks run in the link's timer: keep them short. Their errors go to `board.status()` and the link keeps running.
 - The link runs on the chip's highest hardware timer (ESP32, ESP32-S3: `Timer(3)`; ESP32-C3: `Timer(1)`; `"timer"` in `/iosignal.json` picks another). Your code takes `Timer(board.free_timer())` (usually 0). If your code re-`init`s or `deinit`s the link's timer, the link stops silently until a reset.
 - Other devices: `board.subscribe("abc-123@$state", fn)` and `board.signal("abc-123@", "r1=1")`. Example: [examples/board_relay_buttons.py](examples/board_relay_buttons.py).
 - Without code: a `"device"` entry in `/iosignal.json`, for example `{"type": "relay4.1", "pins": [16, 17, 18, 19], "invert": true}`, makes a pin device (light.1, dimmer.1 PWM, relay4.1, switch2.1~8.1).
-- More examples: [examples/board_iris.py](examples/board_iris.py) (an iris.2 light with four RGB LEDs; hold button 2 to show the Wi-Fi signal and connection on the LEDs), [examples/board_light.py](examples/board_light.py), and short scripts to run once: [blink.py](examples/blink.py), [button_read.py](examples/button_read.py), [board_info.py](examples/board_info.py). [board_default.py](examples/board_default.py) is the plain `main.py` (link only).
+- More examples: [examples/board_iris.py](examples/board_iris.py) (an iris.2 light with four RGB LEDs; hold button 2 to show the Wi-Fi signal and connection on the LEDs), [examples/board_light.py](examples/board_light.py), [examples/board_event_button.py](examples/board_event_button.py) (a button that sends events), and short scripts to run once: [blink.py](examples/blink.py), [button_read.py](examples/button_read.py), [board_info.py](examples/board_info.py). [board_default.py](examples/board_default.py) is the plain `main.py` (link only).
 - A logged-in board without a `name` keeps the name registered for its CID. A burst of commands (a dragged slider) is answered with at most one `$state` per 300 ms, always ending with the latest state.
 
 ### Wi-Fi on small boards
 
 - `"wifi_mode": "b"` uses 802.11b only: it holds on a weaker signal but is slow, so sending stalls more easily during a big transfer (in one spot b dropped 1 of 16 100 kB downloads, the default b/g/n none of 22). When the signal is fair, the default (b/g/n; leave the entry out) is better. The router must allow 802.11b.
 - The link reconnects by itself when its sending stalls (no PONG to a ping, or nothing sent for 10 s), also while commands keep arriving. Every drop and reconnect is written to `/linklog.txt` with the UTC time, the reason and the signal (kept near 4 KB; `"linklog": false` turns it off).
-- Files over 10 kB go at 16 kB/s after their first 10 kB (the board's `"bulk_rate"`; the web IDE and `iosignal-repl` do the same), so no piece is lost to the server's sending limit and other connections are not slowed down. Small files still go at full speed. `"bulk_rate": 0` turns the pacing off.
+- What the board sends in bulk (file reads and REPL output) goes at 12 kB/s and 8 frames a second after the first 8 kB (the board's `"bulk_rate"` and `"msg_rate"`), so nothing is lost to a server's sending limit for one connection and other connections are not slowed down; output that waits is joined into fuller frames. Short files and output still go at once. `"bulk_rate": 0` turns the pacing off. The web IDE paces what it sends by the limits its own connection has; `iosignal-repl` sends files over 10 kB at 16 kB/s.
 
 ### Remote REPL: `iosignal-repl`
 

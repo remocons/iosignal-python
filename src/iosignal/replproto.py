@@ -16,6 +16,10 @@ so the broker relays only sealed bytes. Keys:
 
 ``open`` data: JSON ``{"v":1,"reply":"<controller CID>","cnonce":"<32 hex>","ts":<unix seconds>}``.
 ``opened`` data: JSON ``{"v":1,"cnonce":…,"bnonce":"<32 hex>","info":{…}}``.
+``info.frame`` (2026-12-03, optional): the largest frame data the board takes (REPL input, or a file piece
+with its 4-byte offset); controllers cut to it and keep at most ``8 * frame`` bytes of a put in flight (the board
+acks more often), so a slow board's PONG never waits behind seconds of data. Sent by small boards (ESP8266: 256);
+absent means any size.
 
 Files (session key, same sequence numbers): ``FS`` requests ``{"op": put|close|get|abort|ls|stat|rm|mkdir|rmdir|
 rename, ...}``; ``put`` writes ``<path>.part`` and ``close`` (with ``sha256``) renames it only when size and hash

@@ -43,6 +43,9 @@ class IOMsg(IntEnum):
     AUTH_CLEAR = 0xC4
     SERVER_REDIRECT = 0xC5
     QUOTA = 0xC6  # iosignal 9.0+: u32 LE maxMessageBytes (0: unlimited)
+    SERVER_CAPS = 0xC8  # answer to a CID_REQ with capabilities: u32 LE of the agreed ones (iosignal.client)
+    RX_SKIPPED = 0xC9  # u32 LE size of a message not sent: over the receive limit given in CID_REQ
+    CID_KEY = 0xCA  # after CID_RES: id 6 bytes, key 22 bytes to take this anonymous CID back (Caps.RESUME)
     LOOP = 0xCB
     ECHO = 0xCC
     PING = 0xCD
@@ -56,6 +59,8 @@ class IOMsg(IntEnum):
     SUBSCRIBE_REQ = 0xD4
     UNSUBSCRIBE = 0xD5
     SERVER_SIGNAL = 0xD6
+    SIGNAL_FROM = 0xD7  # a direct signal with its sender: [fromLen, from] then the rest of a SIGNAL
+    SIGNAL_RES = 0xD8  # answer to SIGNAL_REQ: [mid u16 LE, code, count u16 LE]
     IAM = 0xD9
     IAM_RES = 0xDA
     SET = 0xDB
@@ -96,15 +101,17 @@ class Signal:
 
     Direct (unicast) signals arrive with the sender CID removed, e.g. ``@set``.
     CID-subscription signals keep the publisher CID, e.g. ``A@status``.
+    ``from_cid`` is the sender's CID of a direct signal when the server tells it (SIGNAL_FROM), else None.
     """
 
-    __slots__ = ("tag", "type", "data", "e2e")
+    __slots__ = ("tag", "type", "data", "e2e", "from_cid")
 
-    def __init__(self, tag: str, type: int, data: bytes, e2e: bool = False):  # noqa: A002
+    def __init__(self, tag: str, type: int, data: bytes, e2e: bool = False, from_cid=None):  # noqa: A002
         self.tag = tag
         self.type = type
         self.data = data
         self.e2e = e2e  # SIGNAL_E2E: data is still sealed with the sender's E2E key (IOSignal.decrypt_e2e)
+        self.from_cid = from_cid
 
     def __repr__(self) -> str:
         return "Signal(tag=%r, type=%r, data=%r)" % (self.tag, self.type, self.data)

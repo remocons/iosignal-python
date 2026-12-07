@@ -170,7 +170,7 @@ class Client:
             self._redirect = None
             try:
                 await self._session(target)
-                if self.state == State.READY or self._redirect:
+                if self.state == State.READY:  # not after a redirect: a login refused there must wait longer each time
                     delay = 1
             except Exception as e:  # noqa: BLE001
                 self._error("%s: %s" % (type(e).__name__, e))

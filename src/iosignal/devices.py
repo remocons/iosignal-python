@@ -3,7 +3,9 @@
   find     app: #search            device: #notify <id>   (on connecting, and when asked)
   name     <id>$name   = "name" or "name:category" (split at the first ':'; no category is 미분류)
   ui       <id>$ui     = a button list "on,off,toggle", or extended "t=iris.2;p=1;v=1;b=on,off" when the
-                         first key is t, p or v (t official type, p=1 $panel, v=1 $view, b buttons, broker)
+                         first key is t, p or v (t official type, p=1 $panel, v=1 $view, b buttons, broker,
+                         e=1 the device sends events)
+  event    <cid>@event = press=b1;n=17 : a momentary event, "name" or "name=value" and its number 0..255
   state    <id>$state  = on=1;level=70
   command  to <id>@ : a button name as it is, on, off, toggle, key=value
   group    an id starting with # has no command; the app rewrites #ch$state
@@ -21,13 +23,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, NamedTuple
 
-from .client import IOSignal
+from .client import Caps, DeliverError, IOSignal
 from .protocol import Signal, State
 
 __all__ = [
     "UNCATEGORIZED", "RAW_STATE", "Name", "Ui", "parse_name", "format_name", "is_extended_ui", "parse_ui",
-    "format_ui", "parse_list", "parse_state", "format_state", "is_truthy", "render_command", "is_channel_key",
-    "apply_command", "parse_object", "is_group", "Device", "DeviceInfo", "discover", "command",
+    "format_ui", "Event", "parse_event", "format_event", "parse_list", "parse_state", "format_state", "is_truthy", "render_command", "is_channel_key",
+    "apply_command", "parse_object", "is_group", "Device", "DeviceInfo", "discover", "command", "deliver_command",
 ]
 
 #: The category of a device whose $name has none.
@@ -82,6 +84,7 @@ class Ui:
     type: str = ""
     has_panel: bool = False
     has_view: bool = False
+    has_event: bool = False  # e=1: the device sends <cid>@event
     broker: str = ""
     legacy_ui: bool = False  # the plain button list form
 
@@ -103,17 +106,19 @@ def parse_ui(text: Any) -> Ui:
         return Ui(ui=value, legacy_ui=True)
     fields = parse_state(value)
     return Ui(ui=fields.get("b", ""), type=fields.get("t", ""), has_panel=fields.get("p") == "1",
-              has_view=fields.get("v") == "1", broker=fields.get("broker", ""))
+              has_view=fields.get("v") == "1", has_event=fields.get("e") == "1", broker=fields.get("broker", ""))
 
 
-def format_ui(type: str = "", ui: str = "", panel: bool = False, view: bool = False, broker: str = "") -> str:  # noqa: A002
-    """The plain button list, or t=;p=1;v=1;b=;broker= in that order. ';' and line breaks become spaces."""
+def format_ui(type: str = "", ui: str = "", panel: bool = False, view: bool = False, broker: str = "",  # noqa: A002
+              event: bool = False) -> str:
+    """The plain button list, or t=;p=1;v=1;b=;e=1;broker= in that order. ';' and line breaks become spaces.
+    ``event`` (e=1) needs the extended form: a plain button list leaves it out."""
     def clean(v: Any) -> str:
         return re.sub(r"[;\r\n]", " ", str(v or "")).strip()
 
     if not type and not panel and not view:
         return clean(ui)
-    parts = [type and f"t={clean(type)}", panel and "p=1", view and "v=1", ui and f"b={clean(ui)}",
+    parts = [type and f"t={clean(type)}", panel and "p=1", view and "v=1", ui and f"b={clean(ui)}", event and "e=1",
              broker and f"broker={clean(broker)}"]
     return ";".join(p for p in parts if p)
 
@@ -177,7 +182,8 @@ def is_channel_key(key: str) -> bool:
 def apply_command(state: Mapping[str, str], command: str) -> tuple[dict[str, str], bool]:
     """The state after a standard command, and whether it changed (JS simulate.js applyCommand).
 
-    on/off/toggle set ``on``; ``all=0|1`` sets every channel key (:func:`is_channel_key`, 0/1 value);
+    on/off/toggle set ``on``, or without that key the only channel key (``r1`` of a relay1.1; with two or more
+    nothing changes); ``all=0|1`` sets every channel key (:func:`is_channel_key`, 0/1 value);
     ``key=value`` sets one key; anything else is kept as ``last``.
     """
     before = {k: v for k, v in state.items() if k != RAW_STATE}
@@ -185,16 +191,17 @@ def apply_command(state: Mapping[str, str], command: str) -> tuple[dict[str, str
     cmd = str(command if command is not None else "").strip()
     if cmd == "?":  # asks for the state only (the apps' check): nothing changes
         return dict(state), False
-    if cmd in ("on", "off"):
-        nxt["on"] = "1" if cmd == "on" else "0"
-    elif cmd == "toggle":
-        nxt["on"] = "0" if nxt.get("on") == "1" else "1"
+    channels = [k for k, v in nxt.items() if is_channel_key(k) and v in ("0", "1")]
+    if cmd in ("on", "off", "toggle"):
+        if "on" not in nxt and len(channels) > 1:
+            return dict(state), False
+        key = "on" if "on" in nxt or not channels else channels[0]
+        nxt[key] = "1" if cmd == "on" or (cmd == "toggle" and nxt.get(key) != "1") else "0"
     elif "=" in cmd:
         key, value = (s.strip() for s in cmd.split("=", 1))
         if not _KEY.match(key) or ";" in value:
             return dict(state), False
         if key == "all":
-            channels = [k for k, v in nxt.items() if is_channel_key(k) and v in ("0", "1")]
             if not channels or value not in ("0", "1"):
                 return dict(state), False
             for k in channels:
@@ -215,6 +222,50 @@ def parse_object(text: Any) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+# ---- <cid>@event
+
+_EVENT_NAME = re.compile(r"^[a-z0-9]{1,15}$")
+_EVENT_BAD = re.compile(r"[;\x00-\x1f\x7f]")
+_EVENT_NUMBER = re.compile(r"^[0-9]{1,3}$")
+EVENT_VALUE_MAX = 23  # bytes
+
+
+class Event(NamedTuple):
+    name: str
+    value: str = ""
+    n: int | None = None  # the sequence number 0..255, None when the event has none
+
+
+def _event_value_ok(value: str) -> bool:
+    return len(value.encode("utf-8")) <= EVENT_VALUE_MAX and not _EVENT_BAD.search(value)
+
+
+def parse_event(text: Any) -> Event | None:
+    """``"press=b1;n=17"`` is ``Event('press', 'b1', 17)``; None when the name or the value breaks the rule.
+    ``n`` is None when it is missing or not 0..255; other keys after the first piece are ignored."""
+    if not isinstance(text, str):
+        return None
+    first, *rest = text.split(";")
+    name, eq, value = first.partition("=")
+    if not _EVENT_NAME.match(name) or not _event_value_ok(value):
+        return None
+    n = None
+    for piece in rest:
+        if piece.startswith("n="):
+            digits = piece[2:]
+            n = int(digits) if _EVENT_NUMBER.match(digits) and int(digits) <= 255 else None
+    return Event(name, value, n)
+
+
+def format_event(name: str, value: Any = "", n: int | None = None) -> str:
+    """The text of an event, ``""`` when the name or the value breaks the rule. ``n`` is taken modulo 256."""
+    text = "" if value is None else _plain(value)
+    if not isinstance(name, str) or not _EVENT_NAME.match(name) or not _event_value_ok(text):
+        return ""
+    head = f"{name}={text}" if text else name
+    return head if n is None else f"{head};n={int(n) & 255}"
+
+
 # ---- a device on the bus
 
 class Device:
@@ -225,20 +276,30 @@ class Device:
     With ``channel='#lab'`` it is a group member: it answers #search with the channel, follows the shared
     ``#lab$state`` and never overwrites it on connecting. A group needs a type, panel or view.
 
+    With ``events=True`` its ``$ui`` carries ``e=1`` and :meth:`event` sends momentary events on ``<cid>@event``
+    (it needs a type, panel or view, and is not for a group).
+
     Create it before ``io.open()``, or on a ready client: it announces itself on every ready.
     """
 
     def __init__(self, io: IOSignal, name: str, group: str = "", *, type: str = "", ui: str = "",  # noqa: A002
                  panel: dict | None = None, view: dict | None = None, state: Mapping[str, Any] | None = None,
                  channel: str | None = None, on_command: Callable[[str, Device], Any] | None = None,
-                 on_ready: Callable[[Device], Any] | None = None, announce_broker: bool = False):
+                 on_ready: Callable[[Device], Any] | None = None, announce_broker: bool = False,
+                 events: bool = False):
         if channel is not None:
             if not re.match(r"^#[\w-]{1,32}$", channel):
                 raise ValueError("channel must look like #lab")
             if not (type or panel or view):
                 raise ValueError("a group (channel) needs a type, a panel or a view")
+        if events and channel is not None:
+            raise ValueError("a group (channel) sends no events")
+        if events and not (type or panel or view):
+            raise ValueError("events need a type, a panel or a view (e=1 is a key of the extended $ui)")
         parsed = parse_name(name)
         self.io = io
+        self.events = events
+        self._event_number = 0
         self.name = parsed.name
         self.group = group or parsed.group
         self.type, self.ui, self.panel, self.view = type, ui, panel, view
@@ -273,7 +334,8 @@ class Device:
             io.signal(self._tag("view"), json.dumps(self.view, ensure_ascii=False, separators=(",", ":")))
         io.signal(self._tag("name"), format_name(self.name, self.group))
         broker = io.connected_url if self.announce_broker else ""
-        io.signal(self._tag("ui"), format_ui(self.type, self.ui, bool(self.panel), bool(self.view), broker))
+        io.signal(self._tag("ui"), format_ui(self.type, self.ui, bool(self.panel), bool(self.view), broker,
+                                                event=self.events))
         if not self.channel:  # a new member must not reset a group's shared state
             self.publish()
         io.signal("#notify", self.id)
@@ -282,6 +344,17 @@ class Device:
 
     def publish(self) -> bool:
         return self.io.state == State.READY and self.io.signal(self._tag("state"), format_state(self.state))
+
+    def event(self, name: str, value: Any = "") -> bool:
+        """A momentary event on ``<cid>@event`` (``press=b1;n=17``). The number goes up by one with every event
+        sent and wraps after 255. False when it was not sent: not ready, no ``events=True``, or a bad name/value."""
+        if not self.events or self.io.state != State.READY:
+            return False
+        text = format_event(name, value, self._event_number)
+        if not text:
+            return False
+        self._event_number = (self._event_number + 1) & 255
+        return bool(self.io.signal("@event", text))
 
     def set(self, **patch: Any) -> None:
         """Changes state keys and publishes."""
@@ -423,3 +496,31 @@ def command(io: IOSignal, device: DeviceInfo | str, cmd: str) -> bool:
         return io.signal(info.id + "@", cmd)
     nxt, _ = apply_command(parse_state(info.state), cmd)
     return io.signal(info.id + "$state", format_state(nxt))
+
+
+async def deliver_command(io: IOSignal, device: DeviceInfo | str, cmd: str, timeout: float | None = None) -> bool | None:
+    """:func:`command` that tells at once whether the device is there, as the apps' ``DeviceScanner.send``.
+
+    With a server that answers (``io.can("SIGNAL_RESULT")``, :meth:`IOSignal.deliver`):
+
+    - True: the server handed the command to the device. The device's answer is still its ``$state``.
+    - False: no such CID is connected (``NO_TARGET``; a device whose delivery policy refuses this sender
+      looks the same). An app shows it as not answering, without waiting two seconds for a ``$state``.
+
+    None when there is no result to tell: a group (its shared ``#ch$state`` was written, as :func:`command`
+    does), or a server without the capability (the command went as a plain signal).
+
+    Raises DeliverError for anything else: ``CONNECTION_CLOSED`` (not ready; also when the plain signal could
+    not be sent), ``TIMEOUT``, ``RATE_LIMITED``, ``TOO_BIG``, ``DENIED``, ``BAD_TAG``.
+    """
+    info = device if isinstance(device, DeviceInfo) else DeviceInfo(device)
+    if info.is_group or not io.can(Caps.SIGNAL_RESULT):
+        if not command(io, info, cmd):
+            raise DeliverError("CONNECTION_CLOSED", "not sent")
+        return None
+    try:
+        return await io.deliver(info.id + "@", cmd, timeout=timeout) > 0
+    except DeliverError as e:
+        if e.code == "NO_TARGET":
+            return False
+        raise

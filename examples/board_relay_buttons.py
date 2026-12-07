@@ -50,7 +50,7 @@ def on_state(tag, text):
     if not isinstance(text, str) or text == "close":  # "close": the relay went offline
         return
     for part in text.split(";"):
-        key, _, value = part.partition("=")
+        key, value = (part.split("=", 1) + [""])[:2]  # not str.partition: the ESP8266 port has none
         if key.strip():
             state[key.strip()] = value.strip()
 

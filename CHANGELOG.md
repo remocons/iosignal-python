@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.3.0 (2026-12-08)
+
+- Device rules: momentary events on `<cid>@event` (`press=b1;n=17`). `iosignal.devices`: `parse_event`,
+  `format_event`, `Event`, `Ui.has_event` (`e=1` in `$ui`), `format_ui(event=True)`, and
+  `Device(..., events=True)` with `device.event(name, value)`, which numbers each event 0..255.
+- Boards: the same events. `board.device(..., events=True)` puts `e=1` into `$ui`, and `device.event("press", "b1")`
+  sends `press=b1;n=<0..255>` on `<cid>@event` (False when not online or the name or value breaks the rule).
+  `iosignal.mdevice.format_event`, `format_ui(event=True)`.
+- Devices and boards: `on`, `off` and `toggle` also work on a device without an `on` key that has exactly one
+  channel key (`r1` of a relay1.1). With two or more channels they change nothing.
+- Examples for events: `event_button.py`, `event_listen.py`, `board_event_button.py`.
+- `iosignal.devices.deliver_command(io, device, cmd)` (`io.deliver_command()` on the blocking client): a command
+  with the server's answer, as the apps do it. True: handed to the device; False: no such CID online, known at
+  once instead of after waiting for a `$state`; None: nothing to tell (a server without `SIGNAL_RESULT`, where
+  the command goes as a plain signal, or a group). Other failures raise `DeliverError`.
+- `IOSignal.presence(channel, handler)` (asyncio and `iosignal.sync`): who is on a channel, from the server's
+  `<channel>$who` (iosignal 10.16.0 or later). Returns a `Presence` (`members`, `count`, `complete`, `stop()`);
+  the handler gets a `PresenceChange` (`members`, `joined`, `left`, `count`, `complete`). The same as the JS
+  client's `presence()`.
+- `IOSignal` (asyncio and `iosignal.sync`): capabilities. The client asks the server for `want_caps` when it
+  connects (`Caps.SIGNAL_RESULT | Caps.SENDER | Caps.RX_SKIP_NOTICE`); `caps` and `can(name)` tell what was
+  agreed. An older server agrees to none and everything else works as before; `want_caps = 0` sends the CID
+  request of older clients.
+  - `await io.deliver(tag, *values)`: `signal()` with the server's answer, the number of connections reached.
+    `DeliverError.code`: `NO_TARGET`, `NO_SUBSCRIBER`, `TOO_BIG`, `RATE_LIMITED`, `DENIED`, `BAD_TAG`, `TIMEOUT`,
+    `CONNECTION_CLOSED`, `UNSUPPORTED`.
+  - `Signal.from_cid` and, inside the handlers of a direct signal, `io.from_cid`: the sender's CID.
+  - Event `rx_skipped(size)`: a message larger than this connection's receive limit was not sent.
+  The same as the JS client's `deliver()`, `io.from` and `rx_skipped`. Boards (`mclient`, `replpoll`) are unchanged.
+- `IOSignal`: resume. A server with address CIDs and resume gives an anonymous client a key for its CID
+  (`Caps.RESUME`, asked by default, kept in memory). After a reconnect `io.cid` is the same and `io.resumed` is
+  True, so those who subscribed to its tags still receive them. A refusal (the server restarted, another
+  address, too late) is not an error: the client gets a new CID. `login()` on a resumed connection logs in on a
+  new connection. `want_caps` is now 15; other servers behave as before. Boards are unchanged.
+- Channel keys (what `all=0|1` changes) go by name: `r` or `s` and one or two digits (`r1`, `s12`). Other keys that
+  hold 0 or 1 (`b1`, `h1`, `led1`) are no longer changed by `all`. `iosignal.devices.is_channel_key`.
+- Boards: after a refused login the pause before the next try grows to 30 s, also behind a redirect (before, a board
+  with a wrong device key connected again several times a second). The same in `mclient.Client`.
+- Boards: what the board sends in bulk (file reads, REPL output) is paced to fit a server's limit for one connection
+  (`"bulk_rate"`, default 12288 bytes/s after the first 8 kB, and `"msg_rate"`, default 8 frames/s, in
+  `/iosignal.json`). `iosignal-repl` sends files over 10 kB at 16 kB/s, and a file read has no total time limit any
+  more: it stops after 15 s without a piece.
+- ESP8266: the link runs on MicroPython 1.29 with the package in the firmware (the USB setup page installs it). The
+  board runs at 160 MHz (`"cpu_mhz"`), tells the controller its frame size, and survives a fragmented heap.
+- Boards: `"plain": true` in `/iosignal.json` sends and receives frames plain after an encrypted login (for boards
+  that encrypt slowly; signals can then be read on the way, REPL frames stay sealed).
+- New REPL keys are 25 symbols without dashes. Keys with dashes still work.
+- `examples/board_iris.py` sends the compact iris.2 state.
+
 ## 0.2.6 (2026-11-30)
 
 - `IOSignal` (asyncio and `iosignal.sync`): a PING is answered only by a PONG. Other messages show that the server

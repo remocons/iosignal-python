@@ -3,7 +3,7 @@
     iosignal-repl find                         boards (micropython.1) on this home network
     iosignal-repl [-b BOARD] repl              interactive REPL; Ctrl-] leaves, Ctrl-C goes to the board
     iosignal-repl [-b BOARD] exec "CODE"       run code, print its output (exit 1 on an exception)
-    iosignal-repl [-b BOARD] run FILE.py       run a local file on the board without copying it
+    iosignal-repl [-b BOARD] run FILE.py       run a local file on the board (a small board: copied to /_run.py, imported)
     iosignal-repl [-b BOARD] ls [PATH] | cat PATH | get PATH [LOCAL] | put LOCAL [PATH]
                                 rm PATH | mkdir PATH | rmdir PATH | mv PATH TO | info | reset
     iosignal-repl [-b BOARD] update [--pkg DIR] [--force] [--no-reset]
@@ -238,11 +238,19 @@ async def cmd_exec(io, args):
         s.close()
 
 
+RUN_PATH = "/_run.py"  # run on a small board: the code goes as a file first, as the web IDE runs examples
+
+
 async def cmd_run(io, args):
     with open(args.file, "rb") as f:
         code = f.read()
     s = await open_session(io, args)
     try:
+        if s.frame_limit() and len(code) > 2 * s.frame_limit():
+            # A small board (ESP8266) cannot hold big REPL input, or the whole source as one string, next to the
+            # link: put the file and import it (compiled as it is read). Its __name__ is then "_run", not "__main__".
+            await s.files.put(RUN_PATH, code)
+            code = b"import sys\nsys.modules.pop('_run', None)\ntry:\n    import _run\nfinally:\n    sys.modules.pop('_run', None)"
         return await exec_code(s, code)
     finally:
         s.close()

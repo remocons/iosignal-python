@@ -13,18 +13,30 @@ writer task and return False when nothing is connected. Call them from the event
 
 Handlers may be plain functions or coroutine functions; coroutines run as tasks. A handler that raises is
 reported on the ``error`` event and never stops the receive loop.
+
+Capabilities (iosignal protocol stage B): the client asks for ``want_caps`` in CID_REQ and the server answers
+with the ones it has (``caps``, :meth:`IOSignal.can`). On them ride :meth:`IOSignal.deliver` (a signal with the
+server's answer), the sender of a direct signal (``Signal.from_cid``, ``IOSignal.from_cid``) and the
+``rx_skipped`` event. An older server agrees to none and everything else works as before.
+
+Resume (stage C): a server with address CIDs and resume gives an anonymous client a key for its CID (CID_KEY,
+kept in memory). The next connection logs in with it and gets the same CID (``IOSignal.resumed``); when the
+server refuses (a restart, another address, too late) the client quietly asks for a new CID. No login state
+is shown for it, and :meth:`IOSignal.login` on a resumed connection logs in on a new one.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Protocol
+from enum import IntEnum, IntFlag
+from typing import Any, Awaitable, Callable, NamedTuple, Protocol
 
 from . import mbp
 from .boho import ENC_META, Boho
@@ -33,8 +45,10 @@ from .protocol import (
     max_message_bytes, signal_packet, signal_size, subscription_batches, tagged,
 )
 
-__all__ = ["IOSignal", "RpcResponse", "RpcError", "AuthError", "Transport", "websocket_transport", "cong_transport",
-           "default_transport", "CongTransport", "EVENTS"]
+__all__ = ["IOSignal", "RpcResponse", "RpcError", "AuthError", "DeliverError", "Caps", "SignalCode", "Transport",
+           "Presence", "PresenceChange",
+           "websocket_transport", "cong_transport", "default_transport", "CongTransport", "EVENTS",
+           "cid_req_packet", "server_caps", "signal_req_packet", "signal_res", "decode_signal_from", "rx_skipped_size"]
 
 log = logging.getLogger("iosignal")
 
@@ -57,7 +71,7 @@ RECONNECT_MAX = 30.0
 PROMISE_TIMEOUT = 5.0
 LOGIN_ID_BYTES = 8
 
-EVENTS = ("state", "ready", "message", "direct", "server_signal", "iam", "pong", "over_size", "error")
+EVENTS = ("state", "ready", "message", "direct", "server_signal", "iam", "pong", "over_size", "rx_skipped", "error")
 
 _SENDABLE = {State.OPEN, State.SERVER_READY, State.AUTH_REQ, State.AUTH_RES, State.AUTH_FAIL, State.READY}
 
@@ -163,6 +177,147 @@ class AuthError(Exception):
     """The server refused the login (AUTH_FAIL) or cleared it (AUTH_CLEAR)."""
 
 
+class Caps(IntFlag):
+    """Capability bits of CID_REQ and SERVER_CAPS (iosignal CAPS). Only ever appended."""
+
+    SIGNAL_RESULT = 1  # the client sends SIGNAL_REQ and reads SIGNAL_RES: deliver()
+    SENDER = 2  # the client reads SIGNAL_FROM: from_cid
+    RX_SKIP_NOTICE = 4  # the client reads RX_SKIPPED: the rx_skipped event
+    RESUME = 8  # the client reads CID_KEY and takes its anonymous CID back when it connects again: resumed
+
+
+class SignalCode(IntEnum):
+    """The code of SIGNAL_RES: what the server did with a SIGNAL_REQ (iosignal SIGNAL_CODE)."""
+
+    OK = 0
+    NO_TARGET = 1  # no such CID online (or its delivery policy refuses this sender)
+    NO_SUBSCRIBER = 2  # nobody subscribes to the channel
+    TOO_BIG = 3  # over the receiver's limit or the sender's max_message_bytes
+    RATE_LIMITED = 4  # dropped by a quota
+    DENIED = 5  # a reserved tag, a host's tag or refusal, members only
+    BAD_TAG = 6  # the tag is too long or the request is malformed
+
+
+class DeliverError(Exception):
+    """A failed :meth:`IOSignal.deliver`. ``code`` is the JS ``deliver`` error code: the server's answer
+    ``NO_TARGET``, ``NO_SUBSCRIBER``, ``TOO_BIG``, ``RATE_LIMITED``, ``DENIED`` or ``BAD_TAG`` (``ERROR`` for one
+    this client does not know), or ``TIMEOUT``, ``CONNECTION_CLOSED``, ``UNSUPPORTED`` from the client."""
+
+    def __init__(self, code: str, message: str | None = None):
+        super().__init__(message or code)
+        self.code = code
+
+
+class PresenceChange(NamedTuple):
+    """What a :meth:`IOSignal.presence` handler gets on every change (the JS handler's object)."""
+
+    members: set[str]  # the CIDs known to be on the channel (the Presence's own set: copy it to keep it)
+    joined: list[str]  # CIDs of this change; both lists are empty for a list or a number
+    left: list[str]
+    count: int
+    complete: bool  # False until a list came, and when the server only tells the number
+
+
+class Presence:
+    """Who is on a channel, kept up to date by :meth:`IOSignal.presence`. ``stop()`` ends it."""
+
+    def __init__(self, channel: str):
+        self.channel = channel
+        self.members: set[str] = set()
+        self.count = 0
+        self.complete = False
+        self.stop: Callable[[], None] = lambda: None
+
+    def __repr__(self) -> str:
+        return f"Presence({self.channel!r}, count={self.count}, complete={self.complete})"
+
+    def _apply(self, text: Any) -> PresenceChange | None:
+        """One ``<channel>$who`` value: ``=a,b`` the list, ``&c,d`` more of it, ``+cid``, ``-cid``, ``*n`` only
+        the number (more members than the server lists). None for anything else."""
+        if not isinstance(text, str) or not text:
+            return None
+        kind = text[0]
+        cids = text[1:].split(",") if len(text) > 1 else []
+        joined: list[str] = []
+        left: list[str] = []
+        if kind == "=":
+            self.members = set(cids)
+            self.complete = True
+        elif kind == "&":
+            self.members.update(cids)
+        elif kind == "+":
+            joined = [c for c in dict.fromkeys(cids) if c not in self.members]
+            self.members.update(joined)
+        elif kind == "-":
+            left = [c for c in dict.fromkeys(cids) if c in self.members]
+            self.members.difference_update(left)
+        elif kind == "*":
+            digits = text[1:]
+            if not (digits.isascii() and digits.isdigit()):
+                return None
+            self.members = set()
+            self.count = int(digits)
+            self.complete = False
+            return PresenceChange(self.members, joined, left, self.count, False)
+        else:
+            return None
+        if self.complete:
+            self.count = len(self.members)
+        elif kind == "+":
+            self.count += 1 if joined else 0
+        elif kind == "-":
+            self.count = max(0, self.count - 1)
+        return PresenceChange(self.members, joined, left, self.count, self.complete)
+
+
+def cid_req_packet(caps: int = 0, rx_limit: int = 0) -> bytes:
+    """``[CID_REQ]``, or ``[CID_REQ][rxLimit u32 LE][caps u32 LE]`` when asking for capabilities.
+
+    ``rx_limit`` 0 is no receive limit. An older server reads the first five bytes only."""
+    if not caps:
+        return bytes([IOMsg.CID_REQ])
+    return bytes([IOMsg.CID_REQ]) + rx_limit.to_bytes(4, "little") + int(caps).to_bytes(4, "little")
+
+
+def server_caps(packet: bytes) -> int | None:
+    """The capability bits of a SERVER_CAPS packet (u32 LE after the type). None if truncated."""
+    return int.from_bytes(packet[1:5], "little") if len(packet) >= 5 else None
+
+
+def rx_skipped_size(packet: bytes) -> int | None:
+    """The size of an RX_SKIPPED packet (u32 LE after the type). None if truncated."""
+    return int.from_bytes(packet[1:5], "little") if len(packet) >= 5 else None
+
+
+def signal_req_packet(mid: int, signal: bytes) -> bytes:
+    """``[SIGNAL_REQ][mid u16 LE]`` and the SIGNAL packet ``signal`` without its type byte."""
+    return bytes([IOMsg.SIGNAL_REQ]) + mid.to_bytes(2, "little") + signal[1:]
+
+
+def signal_res(packet: bytes) -> tuple[int, int, int] | None:
+    """``(mid, code, count)`` of a SIGNAL_RES packet ``[type][mid u16 LE][code][count u16 LE]``. None if truncated."""
+    if len(packet) < 6:
+        return None
+    return packet[1] | packet[2] << 8, packet[3], packet[4] | packet[5] << 8
+
+
+def decode_signal_from(packet: bytes) -> Signal | None:
+    """Decodes SIGNAL_FROM ``[type][fromLen][from]`` + the rest of a SIGNAL; the sender is ``Signal.from_cid``.
+    None if truncated."""
+    if len(packet) < 2 or len(packet) < 2 + packet[1]:
+        return None
+    from_len = packet[1]
+    signal = decode_signal(packet[1 + from_len:])  # the byte before tagLen stands in for the type
+    if signal is not None:
+        signal.from_cid = bytes(packet[2:2 + from_len]).decode()
+    return signal
+
+
+# The sender of the direct signal being handled, per client: (client, cid). A context variable, so a
+# coroutine handler (a task, which copies the context it was made in) keeps it across its awaits.
+_FROM: contextvars.ContextVar = contextvars.ContextVar("iosignal_from", default=None)
+
+
 def reconnect_delay(attempt: int, rnd: float, base: float = RECONNECT_BASE) -> float:
     """Wait before automatic attempt ``attempt`` (0: the first after a close); ``rnd`` in [0, 1)."""
     if attempt <= 0:
@@ -183,7 +338,8 @@ class IOSignal:
 
     Events (:meth:`on_event`): ``state(State)``, ``ready(cid)``, ``message(Signal)`` for channel and
     CID-subscription signals, ``direct(Signal)`` for signals to this CID, ``server_signal(value)``,
-    ``iam(value)``, ``pong()``, ``over_size()``, ``error(Exception)``.
+    ``iam(value)``, ``pong()``, ``over_size()``, ``rx_skipped(size)`` (the server did not send a message of
+    ``size`` bytes: over this client's receive limit; needs the RX_SKIP_NOTICE capability), ``error(Exception)``.
     """
 
     def __init__(self, url: str | None = None, *, connect: Connector | None = None):
@@ -200,6 +356,18 @@ class IOSignal:
         #: Largest message this connection may send (iosignal 9.0+ QUOTA); None until told or unlimited.
         self.max_message_bytes: int | None = None
         self._quota_told = False
+        #: Capabilities asked of the server in CID_REQ (:class:`Caps` bits). Set before the connection opens
+        #: to ask for fewer; 0 sends the one-byte CID_REQ of older clients.
+        self.want_caps: int = Caps.SIGNAL_RESULT | Caps.SENDER | Caps.RX_SKIP_NOTICE | Caps.RESUME
+        #: True when this connection took back the anonymous CID of the one before it (Caps.RESUME): ``cid``
+        #: is unchanged and those who subscribed to its tags still receive them. Set before ``ready``.
+        self.resumed = False
+        self._resume: tuple[bytes, str] | None = None  # (id 6 bytes, key) of this anonymous CID, memory only
+        self._resume_login = False  # _boho is the resume login of this connection, not a login of the app
+        self._resume_ok = False
+        #: Capabilities agreed with the server on this connection (:class:`Caps` bits); 0 with an older
+        #: server and while not connected. See :meth:`can`.
+        self.caps = 0
         #: Reconnect while closed. :meth:`stop` clears it; :meth:`open` does not restore it, as in JS.
         self.auto_reconnect = True
         self.tx = 0
@@ -222,9 +390,12 @@ class IOSignal:
         self._challenge: bytes | None = None
         self._channels: dict[str, None] = {}  # ordered set
         self._handlers: dict[str, list[Callable]] = {}
+        self._presence_tags: dict[str, int] = {}  # '<channel>$who' -> presence() calls not stopped
+        self._presence_keep: dict[str, bool] = {}  # tags the program had subscribed before presence()
         self._listeners: dict[str, list[Callable]] = {name: [] for name in EVENTS}
         self._state_waiters: list[tuple[frozenset[State], asyncio.Future]] = []
         self._pending: dict[int, asyncio.Future] = {}
+        self._deliveries: dict[int, asyncio.Future] = {}  # deliver() futures; message IDs shared with _pending
         self._mid = 0
         self._tasks: set[asyncio.Task] = set()
 
@@ -268,6 +439,27 @@ class IOSignal:
     def subscriptions(self) -> list[str]:
         return list(self._channels)
 
+    @property
+    def from_cid(self) -> str | None:
+        """The CID that sent the direct signal (``@topic``) now being handled, when the server tells it (the
+        SENDER capability); None otherwise and outside a handler.
+
+        Valid inside tag handlers and ``direct`` event handlers of a direct signal: in a plain function while
+        it runs, and in a coroutine handler for its whole life, awaits included (also in tasks it starts).
+        Code that gets the signal another way (a queue, another thread, a callback scheduled for later) reads
+        ``Signal.from_cid`` instead, which stays with the signal.
+        """
+        current = _FROM.get()
+        return current[1] if current is not None and current[0] is self else None
+
+    def can(self, name: str | int) -> bool:
+        """True when the server agreed to a capability on this connection: a :class:`Caps` name
+        (``"SIGNAL_RESULT"``, ``"SENDER"``, ``"RX_SKIP_NOTICE"``, ``"RESUME"``) or member. False for unknown names."""
+        if isinstance(name, str):
+            bit = Caps.__members__.get(name)
+            return bit is not None and bool(self.caps & bit)
+        return bool(name) and self.caps & name == name
+
     # ---- lifecycle
 
     def open(self, url: str | None = None) -> IOSignal:
@@ -283,7 +475,7 @@ class IOSignal:
         self._next_connect_at = 0.0
         self._connect(self.url)
         if self._keepalive_task is None:
-            self._keepalive_task = asyncio.get_running_loop().create_task(self._keepalive_loop())
+            self._keepalive_task = self._own_task(self._keepalive_loop())
         return self
 
     def close(self) -> None:
@@ -370,10 +562,20 @@ class IOSignal:
             self._emit("error", ValueError(f"login ID {login_id!r} is longer than 8 bytes and is cut to them"))
         self._boho = boho
         self.auth_id = login_id
+        self._resume = None  # a login has its own CID
+        self._resume_login = False
         return self
 
     def login(self, id_: str, key: str | None = None) -> IOSignal:
         """:meth:`auth`, then logs in on the current socket with its challenge."""
+        if self._resume_login:
+            # The resume used this connection's login challenge: log in on a new connection.
+            self._resume = None
+            self._resume_login = self._resume_ok = False
+            self.auth(id_, key)
+            if self._socket_task is not None:
+                self._redirect(self.url)
+            return self
         self.auth(id_, key)
         if self._challenge is not None:
             packet = self._boho.auth_req(self._challenge)
@@ -385,6 +587,7 @@ class IOSignal:
         """Connects anonymously from the next connection on."""
         self._boho = None
         self.auth_id = None
+        self._resume_login = self._resume_ok = False
 
     # ---- receiving
 
@@ -424,6 +627,49 @@ class IOSignal:
         if not tag.startswith("@"):
             self.subscribe(tag)
         return handler
+
+    def presence(self, channel: str, handler: Callable[[PresenceChange], Any] | None = None) -> Presence:
+        """Who is on a channel, JS ``presence(channel, handler)``: follows ``<channel>$who`` (a server with
+        presence, the default from iosignal 10.16.0) and keeps the CIDs subscribed to the channel. It does not
+        subscribe to the channel itself.
+
+        Returns a :class:`Presence` (``members``, ``count``, ``complete``, ``stop()``). The handler is called
+        on every change with a :class:`PresenceChange` ``(members, joined, left, count, complete)``: ``joined``
+        and ``left`` are the CIDs of this change (both empty for a list; a long list comes in several calls).
+        ``complete`` is False until a list came and when the server only tells the number (``count``; more
+        members than its maxList). A reconnect brings the list again. ``stop()`` removes the handler and the
+        subscription (kept when the program had subscribed to the tag itself or another presence uses it).
+
+            room = io.presence("room", lambda c: print(c.joined, c.left, c.count))
+        """
+        if not isinstance(channel, str) or not channel or "@" in channel:
+            raise ValueError("presence: a channel name")
+        if handler is not None and not callable(handler):
+            raise TypeError("handler is not callable")
+        tag = channel + "$who"
+        state = Presence(channel)
+        keep = tag in self._channels and tag not in self._presence_tags  # the program's own subscription stays
+
+        def on_who(signal: Signal) -> None:
+            change = state._apply(signal.text if signal.type == PayloadType.TEXT else None)
+            if change is not None and handler is not None:
+                self._call(handler, (change,))
+
+        def stop() -> None:
+            state.stop = lambda: None
+            self.off(tag, on_who)
+            self._presence_tags[tag] -= 1
+            if not self._presence_tags[tag]:
+                del self._presence_tags[tag]
+                if not self._presence_keep.pop(tag, False) and tag not in self._handlers:
+                    self.unsubscribe(tag)
+
+        self.listen(tag, on_who)
+        self._presence_tags[tag] = self._presence_tags.get(tag, 0) + 1
+        if keep:
+            self._presence_keep[tag] = True
+        state.stop = stop
+        return state
 
     def subscribe(self, tags: str) -> bool:
         """Subscribes to exact tags (comma separated, no spaces). Remembered for reconnects."""
@@ -546,6 +792,47 @@ class IOSignal:
             if self._pending.get(mid) is fut:
                 del self._pending[mid]
 
+    async def deliver(self, tag: str, *values: Any, timeout: float | None = None) -> int:
+        """:meth:`signal` with the server's answer (SIGNAL_REQ / SIGNAL_RES), JS ``deliver(tag, ...args)``.
+
+        Returns the number of connections the message was handed to: 1 for a direct ``cid@topic`` message,
+        the subscribers reached for a channel. That the server handed it over does not mean a device acted on it.
+
+        Raises DeliverError with ``code`` NO_TARGET (no such CID online), NO_SUBSCRIBER, TOO_BIG, RATE_LIMITED,
+        DENIED, BAD_TAG, TIMEOUT (no answer in ``timeout`` seconds, default ``call_timeout``),
+        CONNECTION_CLOSED (not ready, or closed before the answer) or UNSUPPORTED (the server did not agree
+        to the SIGNAL_RESULT capability: see :meth:`can`). ValueError for a tag that does not fit.
+        """
+        if tag.startswith("@") and self.cid:
+            encode_tag(self.cid + tag)
+        packet = signal_packet(tag, *encode_payload(*values))
+        if self.state != State.READY:
+            raise DeliverError("CONNECTION_CLOSED", "not connected")
+        if not self.can(Caps.SIGNAL_RESULT):
+            raise DeliverError("UNSUPPORTED", "the server does not answer SIGNAL_REQ")
+        self._mid = (self._mid + 1) & 0xFFFF
+        mid = self._mid
+        old = self._deliveries.pop(mid, None)
+        if old is not None and not old.done():
+            old.set_exception(DeliverError("TIMEOUT", "message ID reused"))
+        fut = asyncio.get_running_loop().create_future()
+        self._deliveries[mid] = fut
+        if not self._send_enc(signal_req_packet(mid, packet)):
+            self._deliveries.pop(mid, None)
+            if self._send_error == "over size":
+                raise DeliverError("TOO_BIG", "not sent: over this connection's max_message_bytes")
+            raise DeliverError("CONNECTION_CLOSED", "not connected")
+        wait = timeout if timeout is not None else self.call_timeout
+        try:
+            return await asyncio.wait_for(asyncio.shield(fut), wait)
+        except asyncio.TimeoutError:
+            raise DeliverError("TIMEOUT", f"no answer in {wait:g} s") from None
+        finally:
+            if self._deliveries.get(mid) is fut:
+                del self._deliveries[mid]
+            if fut.done() and not fut.cancelled():
+                fut.exception()  # read, so a failure nobody awaited (cancelled caller) is not logged
+
     def signal_e2e(self, tag: str, data: bytes | str, key: str | bytes) -> bool:
         """Sends ``data`` sealed with an E2E key the server never sees (JS ``signal_e2e``): only a receiver with
         the key opens it, with :meth:`decrypt_e2e`. As in JS, only from a logged-in connection."""
@@ -613,7 +900,15 @@ class IOSignal:
         self._set_state(State.CONNECTING)
         self._hello_pending_since = time.monotonic()
         self._queue = asyncio.Queue()
-        self._socket_task = asyncio.get_running_loop().create_task(self._run_socket(self._gen, target, self._queue))
+        self._socket_task = self._own_task(self._run_socket(self._gen, target, self._queue))
+
+    @staticmethod
+    def _own_task(coro: Awaitable) -> asyncio.Task:
+        """A task of the client itself. open() may be called from a handler of a direct signal: the task
+        must not inherit that handler's from_cid."""
+        ctx = contextvars.copy_context()
+        ctx.run(_FROM.set, None)
+        return ctx.run(asyncio.get_running_loop().create_task, coro)
 
     async def _run_socket(self, gen: int, target: str, queue: asyncio.Queue) -> None:
         transport: Transport | None = None
@@ -674,6 +969,7 @@ class IOSignal:
         self._socket_task = None
         self._queue = None
         self.cid = ""
+        self.caps = 0
         self._challenge = None
         self._ping_sent_at = 0.0
         self._pings_out = 0
@@ -720,6 +1016,10 @@ class IOSignal:
         for fut in pending.values():
             if not fut.done():
                 fut.set_exception(RpcError(reason))
+        deliveries, self._deliveries = self._deliveries, {}
+        for fut in deliveries.values():
+            if not fut.done():
+                fut.set_exception(DeliverError("CONNECTION_CLOSED", reason))
 
     async def _keepalive_loop(self) -> None:
         while True:
@@ -797,8 +1097,24 @@ class IOSignal:
             self._hello_pending_since = 0.0
             self._challenge = bytes(buffer)
             self._set_state(State.SERVER_READY)
-            if self._boho is None:
-                self._send_raw(bytes([IOMsg.CID_REQ]))
+            if self._resume_login:  # left from the connection before
+                self._boho = None
+            self._resume_login = self._resume_ok = False
+            if self._boho is None and self._resume is not None and int(self.want_caps) & Caps.RESUME:
+                # Take the anonymous CID back: a login with the ID '?' | id | 0 and the key. The app sees
+                # no login state; AUTH_FAIL just asks for a new CID.
+                boho = Boho()
+                boho.set_id8(b"?" + self._resume[0] + b"\x00")
+                boho.set_key(self._resume[1])
+                packet = boho.auth_req(buffer)
+                if packet is not None and self._send_raw(packet):
+                    self._boho = boho
+                    self._resume_login = True
+                else:
+                    self._resume = None
+                    self._send_cid_req()
+            elif self._boho is None:
+                self._send_cid_req()
             else:
                 packet = self._boho.auth_req(buffer)  # CID_REQ follows AUTH_RES
                 if packet is None:
@@ -806,10 +1122,25 @@ class IOSignal:
                     self._emit("error", ValueError("malformed SERVER_TIME_NONCE"))
                 elif self._send_raw(packet):
                     self._set_state(State.AUTH_REQ)
+        elif t == IOMsg.AUTH_RES and self._resume_login:
+            if self._boho.verify_auth_res(buffer):
+                self._resume_ok = True
+                self._send_cid_req()
+            else:  # not the server that gave the key: start over on a new connection
+                self._resume = None
+                self._boho = None
+                self._resume_login = False
+                self.close()
+        elif t == IOMsg.AUTH_FAIL and self._resume_login:
+            # The CID could not be taken back: forget it and go on as a new anonymous connection.
+            self._resume = None
+            self._boho = None
+            self._resume_login = False
+            self._send_cid_req()
         elif t == IOMsg.AUTH_RES:
             if self._boho is not None and self._boho.verify_auth_res(buffer):
                 self._set_state(State.AUTH_RES)
-                self._send_raw(bytes([IOMsg.CID_REQ]))
+                self._send_cid_req()
             else:
                 self._set_state(State.AUTH_FAIL)
         elif t == IOMsg.AUTH_FAIL:
@@ -818,6 +1149,7 @@ class IOSignal:
             self._set_state(State.AUTH_FAIL)
         elif t == IOMsg.CID_RES:
             self.cid = buffer[1:].decode()
+            self.resumed = self._resume_ok
             self._reconnect_attempts = 0
             self._set_state(State.READY)  # before re-subscribing, as the JS client does
             for batch in subscription_batches(self._channels):
@@ -828,6 +1160,26 @@ class IOSignal:
             if signal is not None:
                 signal.e2e = t == IOMsg.SIGNAL_E2E
                 self._dispatch(signal)
+        elif t == IOMsg.SIGNAL_FROM:
+            signal = decode_signal_from(buffer)
+            if signal is not None:
+                self._dispatch(signal)
+        elif t == IOMsg.SIGNAL_RES:
+            res = signal_res(buffer)
+            if res is not None:
+                self._on_signal_res(*res)
+        elif t == IOMsg.SERVER_CAPS:
+            caps = server_caps(buffer)
+            if caps is not None:
+                self.caps = caps & int(self.want_caps)
+        elif t == IOMsg.CID_KEY:
+            if len(buffer) == 29 and self.auth_id is None:
+                self._resume = (bytes(buffer[1:7]), bytes(buffer[7:]).decode("ascii", "replace"))
+        elif t == IOMsg.RX_SKIPPED:
+            # A message of this size was not sent to us: larger than the receive limit we gave.
+            size = rx_skipped_size(buffer)
+            if size is not None:
+                self._emit("rx_skipped", size)
         elif t == IOMsg.PING:
             self._send_raw(bytes([IOMsg.PONG]))
         elif t == IOMsg.PONG:
@@ -865,6 +1217,24 @@ class IOSignal:
             else:
                 self._redirect(buffer[1:].decode())
 
+    def _send_cid_req(self) -> None:
+        self.caps = 0  # of one connection: agreed again by the SERVER_CAPS that follows, if any
+        self._send_raw(cid_req_packet(int(self.want_caps)))
+
+    def _on_signal_res(self, mid: int, code: int, count: int) -> None:
+        """SIGNAL_RES: settles the deliver() of that message ID."""
+        fut = self._deliveries.pop(mid, None)
+        if fut is None or fut.done():
+            return
+        if code == SignalCode.OK:
+            fut.set_result(count)
+            return
+        try:
+            name = SignalCode(code).name
+        except ValueError:  # a code from a newer server
+            name = "ERROR"
+        fut.set_exception(DeliverError(name))
+
     def _on_response(self, buffer: bytes) -> None:
         res = mbp.unpack(buffer)
         if res is None or not isinstance(res.get("mid"), int):
@@ -883,10 +1253,15 @@ class IOSignal:
     def _dispatch(self, signal: Signal) -> None:
         """Same order as JS: direct signals go to ``@`` and their tag, others to the tag; then the event."""
         if signal.is_direct:
-            self._invoke("@", signal)
-            if signal.tag != "@":
-                self._invoke(signal.tag, signal)
-            self._emit("direct", signal)
+            # from_cid is the sender while these handlers run (and in the tasks of coroutine handlers).
+            token = _FROM.set((self, signal.from_cid))
+            try:
+                self._invoke("@", signal)
+                if signal.tag != "@":
+                    self._invoke(signal.tag, signal)
+                self._emit("direct", signal)
+            finally:
+                _FROM.reset(token)
         else:
             self._invoke(signal.tag, signal)
             self._emit("message", signal)
