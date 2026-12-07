@@ -7,7 +7,7 @@ import unittest
 
 from _path import iosignal  # noqa: F401
 from iosignal import devices
-from iosignal.client import IOSignal
+from iosignal.client import DeliverError, IOSignal
 from iosignal.devices import (
     Device, apply_command, format_name, format_state, format_ui, is_extended_ui, parse_name, parse_state, parse_ui,
 )
@@ -57,6 +57,17 @@ class ConformanceTest(unittest.TestCase):
         for c in self.cases["formatUi"]["cases"]:
             self.assertEqual(c["output"], format_ui(**c["input"]), c["input"])
 
+    def test_event(self):
+        for c in self.cases["event"]["cases"]:
+            got = devices.parse_event(c["input"])
+            self.assertEqual(c["event"], None if got is None else got._asdict(), c["input"])
+        for c in self.cases["formatEvent"]["cases"]:
+            self.assertEqual(c["output"], devices.format_event(**c["input"]), c["input"])
+        for c in self.cases["uiEvent"]["cases"]:
+            self.assertEqual(c["event"], parse_ui(c["input"]).has_event, c["input"])
+        for c in self.cases["uiEvent"]["format"]:
+            self.assertEqual(c["output"], format_ui(**c["input"]), c["input"])
+
     def test_state(self):
         for c in self.cases["state"]["cases"]:
             parsed = parse_state(c["input"])
@@ -66,7 +77,7 @@ class ConformanceTest(unittest.TestCase):
     def test_channel_keys_and_all(self):
         for c in self.cases["channelKey"]["cases"]:
             self.assertEqual(c["channel"], devices.is_channel_key(c["key"]), c["key"])
-        for c in self.cases["allCommand"]["cases"]:
+        for c in self.cases["allCommand"]["cases"] + self.cases["powerCommand"]["cases"]:
             state = parse_state(c["state"])
             state.pop("_", None)
             self.assertEqual((c["fields"], c["changed"]), devices.apply_command(state, c["command"]),
@@ -104,6 +115,7 @@ class BusServer(FakeServer):
 
     def __init__(self):
         super().__init__()
+        self.route_direct = False  # routed below
         self.retained: dict[str, bytes] = {}
 
     def subs(self, t):
@@ -183,6 +195,43 @@ class DeviceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("on=0;level=80;last=unknown", states[-1])
         self.assertNotIn("#notify", app.subscriptions)  # what only the search used is gone
 
+    async def test_events(self):
+        server = BusServer()
+        io = await self.client(server)
+        with self.assertRaises(ValueError):
+            Device(io, "버튼", ui="on,off", events=True)
+        with self.assertRaises(ValueError):
+            Device(io, "버튼", type="switch2.1", channel="#lab", events=True)
+        button = Device(io, "버튼:현관", type="switch2.1", state={"s1": 0, "s2": 0}, events=True)
+        self.assertFalse(button.event("press", "b1"))  # not ready: not sent, no number used
+        io.open()
+        await io.ready()
+        app = await self.client(server)
+        app.open()
+        await app.ready()
+        got = []
+        app.listen(io.cid + "@event", lambda s: got.append(devices.parse_event(s.text)))
+        info = (await devices.discover(app, wait=0.2))[0]
+        self.assertTrue(info.ui.has_event)
+        self.assertEqual("t=switch2.1;e=1", info.ui_text)
+
+        self.assertTrue(button.event("press", "b1"))
+        self.assertTrue(button.event("motion"))
+        self.assertFalse(button.event("Bad"))
+        self.assertFalse(button.event("k", "a;b"))
+        for i in range(2, 257):
+            button.event("tick", i)
+        await until(lambda: len(got) >= 257)
+        self.assertEqual([("press", "b1", 0), ("motion", "", 1), ("tick", "2", 2)], [tuple(e) for e in got[:3]])
+        self.assertEqual([("tick", "255", 255), ("tick", "256", 0)], [tuple(e) for e in got[-2:]])
+        self.assertEqual({"s1": "0", "s2": "0"}, button.state)
+
+        quiet_io = await self.client(server)
+        quiet = Device(quiet_io, "조명", type="light.1")
+        quiet_io.open()
+        await quiet_io.ready()
+        self.assertFalse(quiet.event("press"))
+
     async def test_announce_order_and_panel(self):
         server = BusServer()
         io = await self.client(server)
@@ -244,6 +293,52 @@ class DeviceTest(unittest.IsolatedAsyncioTestCase):
             Device(a, "x", channel="#lab")  # a group needs a type, panel or view
         with self.assertRaises(ValueError):
             Device(a, "x", type="light.1", channel="lab")
+
+    async def test_deliver_command(self):
+        server = BusServer()
+        dev = await self.client(server)
+        lamp = Device(dev, "전등:방", type="light.1", state={"on": "0"})
+        dev.open()
+        await dev.ready()
+        app = await self.client(server)
+        with self.assertRaises(DeliverError) as e:  # not connected
+            await devices.deliver_command(app, dev.cid, "on")
+        self.assertEqual("CONNECTION_CLOSED", e.exception.code)
+        app.open()
+        await app.ready()
+        # The server answers: handed over (True), or no such CID online (False) at once.
+        self.assertIs(True, await devices.deliver_command(app, devices.DeviceInfo(dev.cid), "on"))
+        await until(lambda: lamp.state.get("on") == "1")
+        self.assertIs(False, await devices.deliver_command(app, "?gone", "on"))
+        with self.assertRaises(DeliverError) as e:  # any other failure is raised
+            await devices.deliver_command(app, "silent", "on", timeout=0.02)
+        self.assertEqual("TIMEOUT", e.exception.code)
+        # A group has no command: its shared state is written, and there is nothing to tell.
+        n = len(server.received)
+        self.assertIsNone(await devices.deliver_command(app, devices.DeviceInfo("#lab", state="s1=0;s2=0"), "s2=1"))
+        await until(lambda: len(server.received) > n)
+        sent = [d for _, d in server.received[n:]]
+        self.assertEqual([(IOMsg.SIGNAL, "#lab$state", "s1=0;s2=1")],
+                         [(d[0], decode_signal(d).tag, decode_signal(d).text) for d in sent])
+
+        # A server without SIGNAL_RESULT: the plain command, no result.
+        old = BusServer()
+        old.caps = 0
+        dev2 = await self.client(old)
+        lamp2 = Device(dev2, "전등", type="light.1", state={"on": "0"})
+        dev2.open()
+        await dev2.ready()
+        app2 = await self.client(old)
+        app2.open()
+        await app2.ready()
+        self.assertIsNone(await devices.deliver_command(app2, dev2.cid, "on"))
+        await until(lambda: lamp2.state.get("on") == "1")
+        self.assertIsNone(await devices.deliver_command(app2, "?gone", "on"))  # unknown: wait for $state as before
+        self.assertFalse(any(d[0] == IOMsg.SIGNAL_REQ for _, d in old.received))
+        app2.close()
+        with self.assertRaises(DeliverError) as e:
+            await devices.deliver_command(app2, dev2.cid, "on")
+        self.assertEqual("CONNECTION_CLOSED", e.exception.code)
 
 
 if __name__ == "__main__":

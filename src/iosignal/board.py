@@ -20,14 +20,22 @@ Wi-Fi power save is always off.
 "timer" (optional): the hardware timer number the link runs on; default the highest the chip has (ESP32,
 S3: 3; C3, C6: 1), so user code can take Timer(0). Never give user code the same number.
 "wifi_mode" (optional): "b" for 802.11b only (slower, but holds on a much weaker signal: a far room), "bg", "bgn".
-"bulk_rate" (optional): bytes/s for a file read past its first 10 KB (default 16384, 0: no pacing). Keeps big
-transfers under the server's message quota without losing pieces; small files go at full speed.
+"bulk_rate" (optional): bytes/s of what the board sends in bulk, file reads and REPL output (default 12288 after
+8 KB at once; 0: no pacing), and "msg_rate" (optional): such frames a second (default 8). The defaults keep long
+transfers and output under a server's limits for one connection (the service: 10 messages and 16 KB a second for
+an anonymous board) without losing pieces; short ones go at once. A logged-in board may raise them.
+"plain" (optional, default false: frames encrypted): true sends and receives frames plain after an encrypted login;
+signals can then be read on the way, the REPL frames stay sealed. Only worth it on a board that encrypts in pure
+Python (an ESP8266 on the official image: 158 -> 40 ms a command); the setup page's ESP8266 firmware has Ascon in C
+and is as fast encrypted (39 ms), so keep the default there. Needs a server that takes IOMsg.ENC_MODE (iosignal
+after 2026-12-03; an older one still encrypts what it sends).
 /linklog.txt: every drop and reconnect with UTC time and the Wi-Fi signal, kept near 4 KB ("linklog": false: off).
 
 Without "id" the board connects anonymously (its CID changes every time; only for trying things out).
 """
 
 import json
+import sys
 
 link = None
 _name = None
@@ -51,6 +59,12 @@ def start(config="/iosignal.json"):
     if not cfg or "server" not in cfg:
         print("iosignal: no %s with a server, not started" % config)
         return None
+    if sys.platform == "esp8266":  # 160 MHz halves the pure-Python Ascon time (300 B: 554 -> 264 ms), 2026-12-03
+        try:
+            import machine
+            machine.freq(cfg.get("cpu_mhz", 160) * 1000000)
+        except Exception as e:  # noqa: BLE001 - a bad value must not stop the board
+            print("iosignal: cpu_mhz:", e)
     wifi = _load("/wifi.json")
     device = _load("/device.json") or {}
     repl = _load("/repl.json") or {}
@@ -74,7 +88,8 @@ def start(config="/iosignal.json"):
                           wifi=(wifi["ssid"], wifi["password"]) if wifi else None,
                           name=cfg.get("name"), txpower=cfg.get("txpower"), wifi_mode=cfg.get("wifi_mode"),
                           linklog=cfg.get("linklog", True), timer=cfg.get("timer"),
-                          bulk_rate=cfg.get("bulk_rate", replpoll.BULK_RATE))
+                          bulk_rate=cfg.get("bulk_rate", replpoll.BULK_RATE), plain=cfg.get("plain"),
+                          msg_rate=cfg.get("msg_rate", replpoll.MSG_RATE))
     _name = cfg.get("name")
     del key, device, repl, wifi
     if cfg.get("device"):
@@ -87,16 +102,18 @@ def start(config="/iosignal.json"):
 
 
 def device(name=None, type="", state=None, buttons="", panel=None, view=None, on_command=None,  # noqa: A002
-           on_change=None):
+           on_change=None, events=False):
     """Makes the board a device (device rules): see iosignal.mdevice. ``name`` defaults to the config's name.
 
         lamp = board.device(type="light.1", state="on=0", on_change=lambda d: led.value(d.get("on") == "1"))
+
+    ``events=True``: the device sends momentary events, ``lamp.event("press", "b1")`` (``$ui`` gets ``e=1``).
     """
     if link is None:
         raise RuntimeError("iosignal.board is not started (main.py: iosignal.board.start())")
     from .mdevice import Device
     d = Device(name or _name, type=type, state=state, buttons=buttons, panel=panel, view=view,
-               on_command=on_command, on_change=on_change)
+               on_command=on_command, on_change=on_change, events=events)
     link.set_device(d)
     return d
 

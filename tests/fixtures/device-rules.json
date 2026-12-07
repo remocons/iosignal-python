@@ -1,6 +1,6 @@
 {
-  "about": "Cases every implementation of the IOSignal device rules must answer the same way (JavaScript, Kotlin, C++, Python). Inputs are the values a device sends; expected results follow shared/discovery.js, shared/state.js and shared/simulate.js.",
-  "rev": 3,
+  "about": "Cases every implementation of the IOSignal device rules must answer the same way (JavaScript, Kotlin, C++, Python). Inputs are the values a device sends; expected results follow shared/discovery.js (also the events), shared/state.js and shared/simulate.js.",
+  "rev": 5,
   "name": {
     "about": "parseName($name): split at the first \":\"; trim both parts; line breaks become spaces.",
     "cases": [
@@ -559,6 +559,175 @@
       }
     ]
   },
+  "powerCommand": {
+    "about": "applyCommand(state, \"on\" | \"off\" | \"toggle\"): changes the key on when the state has it. Without on, exactly one channel key (channelKey, value 0 or 1) is changed instead; with two or more nothing changes (the device still answers with its $state). Without on and without channel keys the key on is added.",
+    "cases": [
+      {
+        "state": "on=0",
+        "command": "toggle",
+        "fields": {
+          "on": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "on=1;level=50",
+        "command": "off",
+        "fields": {
+          "on": "0",
+          "level": "50"
+        },
+        "changed": true
+      },
+      {
+        "state": "on=1",
+        "command": "on",
+        "fields": {
+          "on": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "r1=0",
+        "command": "toggle",
+        "fields": {
+          "r1": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=1",
+        "command": "toggle",
+        "fields": {
+          "r1": "0"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=0",
+        "command": "on",
+        "fields": {
+          "r1": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=1",
+        "command": "on",
+        "fields": {
+          "r1": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "r1=1",
+        "command": "off",
+        "fields": {
+          "r1": "0"
+        },
+        "changed": true
+      },
+      {
+        "state": "s1=0",
+        "command": "toggle",
+        "fields": {
+          "s1": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "s3=1;temp=21",
+        "command": "toggle",
+        "fields": {
+          "s3": "0",
+          "temp": "21"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=0;r2=1",
+        "command": "toggle",
+        "fields": {
+          "r1": "0",
+          "r2": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "s1=0;s2=0",
+        "command": "on",
+        "fields": {
+          "s1": "0",
+          "s2": "0"
+        },
+        "changed": false
+      },
+      {
+        "state": "r1=1;s1=1",
+        "command": "off",
+        "fields": {
+          "r1": "1",
+          "s1": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "on=0;r1=1",
+        "command": "toggle",
+        "fields": {
+          "on": "1",
+          "r1": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "on=1;s1=1;s2=1",
+        "command": "off",
+        "fields": {
+          "on": "0",
+          "s1": "1",
+          "s2": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=0;b1=1",
+        "command": "toggle",
+        "fields": {
+          "r1": "1",
+          "b1": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "r1=0;r2=x",
+        "command": "on",
+        "fields": {
+          "r1": "1",
+          "r2": "x"
+        },
+        "changed": true
+      },
+      {
+        "state": "led1=0",
+        "command": "toggle",
+        "fields": {
+          "led1": "0",
+          "on": "1"
+        },
+        "changed": true
+      },
+      {
+        "state": "level=5",
+        "command": "toggle",
+        "fields": {
+          "level": "5",
+          "on": "1"
+        },
+        "changed": true
+      }
+    ]
+  },
   "fillState": {
     "about": "Compact state (2026-12-02): a widget with \"fallback\" reads that key when the state leaves its own key out (one step, no chain). Schema implementations only (JS schema.js fillState, Kotlin Schema.fill); boards and Python do not draw screens. schema is a screen with fallback keys; fields is the state the widgets see (without the raw '_' text).",
     "schema": {
@@ -659,6 +828,397 @@
         "fields": {
           "h1": "5"
         }
+      }
+    ]
+  },
+  "event": {
+    "about": "parseEvent(<cid>@event): \"name\" or \"name=value\" (split at the first \"=\"), then \";n=<0..255>\". The name is 1 to 15 lowercase letters and digits; the value is at most 23 bytes without \";\" and control characters. A bad name or value gives no event (null). n is null when it is missing or not an integer 0..255 (1 to 3 digits); other keys are ignored.",
+    "cases": [
+      {
+        "input": "press=b1;n=17",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": 17
+        }
+      },
+      {
+        "input": "motion;n=3",
+        "event": {
+          "name": "motion",
+          "value": "",
+          "n": 3
+        }
+      },
+      {
+        "input": "action=double;n=200",
+        "event": {
+          "name": "action",
+          "value": "double",
+          "n": 200
+        }
+      },
+      {
+        "input": "press=b1",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": null
+        }
+      },
+      {
+        "input": "ring",
+        "event": {
+          "name": "ring",
+          "value": "",
+          "n": null
+        }
+      },
+      {
+        "input": "press=b1;n=0",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": 0
+        }
+      },
+      {
+        "input": "press=b1;n=255",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": 255
+        }
+      },
+      {
+        "input": "press=b1;n=256",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": null
+        }
+      },
+      {
+        "input": "press=b1;n=-1",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": null
+        }
+      },
+      {
+        "input": "press=b1;n=1.5",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": null
+        }
+      },
+      {
+        "input": "press=b1;n=",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": null
+        }
+      },
+      {
+        "input": "press=b1;n=0017",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": null
+        }
+      },
+      {
+        "input": "press=b1;n=007",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": 7
+        }
+      },
+      {
+        "input": "set=a=b;n=1",
+        "event": {
+          "name": "set",
+          "value": "a=b",
+          "n": 1
+        }
+      },
+      {
+        "input": "press=;n=4",
+        "event": {
+          "name": "press",
+          "value": "",
+          "n": 4
+        }
+      },
+      {
+        "input": "press=b1;x=9;n=5",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": 5
+        }
+      },
+      {
+        "input": "press=b1;n=5;x=9",
+        "event": {
+          "name": "press",
+          "value": "b1",
+          "n": 5
+        }
+      },
+      {
+        "input": "press=버튼;n=2",
+        "event": {
+          "name": "press",
+          "value": "버튼",
+          "n": 2
+        }
+      },
+      {
+        "input": "abcdefghijklmno=1;n=1",
+        "event": {
+          "name": "abcdefghijklmno",
+          "value": "1",
+          "n": 1
+        }
+      },
+      {
+        "input": "abcdefghijklmnop=1;n=1",
+        "event": null
+      },
+      {
+        "input": "k=12345678901234567890123;n=9",
+        "event": {
+          "name": "k",
+          "value": "12345678901234567890123",
+          "n": 9
+        }
+      },
+      {
+        "input": "k=123456789012345678901234;n=9",
+        "event": null
+      },
+      {
+        "input": "k=가나다라마바사아;n=1",
+        "event": null
+      },
+      {
+        "input": "Press=b1;n=1",
+        "event": null
+      },
+      {
+        "input": "door_open;n=1",
+        "event": null
+      },
+      {
+        "input": " press=b1;n=1",
+        "event": null
+      },
+      {
+        "input": "press=b 1;n=1",
+        "event": {
+          "name": "press",
+          "value": "b 1",
+          "n": 1
+        }
+      },
+      {
+        "input": "press=a\tb;n=1",
+        "event": null
+      },
+      {
+        "input": "=b1;n=1",
+        "event": null
+      },
+      {
+        "input": ";n=1",
+        "event": null
+      },
+      {
+        "input": "",
+        "event": null
+      }
+    ]
+  },
+  "formatEvent": {
+    "about": "formatEvent({ name, value, n }): the text of an event, \"\" when the name or the value breaks the rule. n is taken modulo 256; n null leaves the number out. A device counts n up by one with every event it sends, 0 after 255.",
+    "cases": [
+      {
+        "input": {
+          "name": "press",
+          "value": "b1",
+          "n": 17
+        },
+        "output": "press=b1;n=17"
+      },
+      {
+        "input": {
+          "name": "motion",
+          "value": "",
+          "n": 3
+        },
+        "output": "motion;n=3"
+      },
+      {
+        "input": {
+          "name": "ring",
+          "value": "",
+          "n": null
+        },
+        "output": "ring"
+      },
+      {
+        "input": {
+          "name": "press",
+          "value": "b1",
+          "n": 255
+        },
+        "output": "press=b1;n=255"
+      },
+      {
+        "input": {
+          "name": "press",
+          "value": "b1",
+          "n": 256
+        },
+        "output": "press=b1;n=0"
+      },
+      {
+        "input": {
+          "name": "press",
+          "value": "b1",
+          "n": 0
+        },
+        "output": "press=b1;n=0"
+      },
+      {
+        "input": {
+          "name": "set",
+          "value": "a=b",
+          "n": 1
+        },
+        "output": "set=a=b;n=1"
+      },
+      {
+        "input": {
+          "name": "Press",
+          "value": "b1",
+          "n": 1
+        },
+        "output": ""
+      },
+      {
+        "input": {
+          "name": "",
+          "value": "b1",
+          "n": 1
+        },
+        "output": ""
+      },
+      {
+        "input": {
+          "name": "abcdefghijklmnop",
+          "value": "",
+          "n": 1
+        },
+        "output": ""
+      },
+      {
+        "input": {
+          "name": "k",
+          "value": "a;b",
+          "n": 1
+        },
+        "output": ""
+      },
+      {
+        "input": {
+          "name": "k",
+          "value": "123456789012345678901234",
+          "n": 1
+        },
+        "output": ""
+      }
+    ]
+  },
+  "uiEvent": {
+    "about": "$ui key e: e=1 says the device sends <cid>@event (parseUi: hasEvent). Only 1 turns it on, and only in the extended form; e is never the first key. formatUi({ ..., event: true }) writes e=1 after b and before broker, and leaves it out of a plain button list.",
+    "cases": [
+      {
+        "input": "t=switch2.1;e=1",
+        "event": true
+      },
+      {
+        "input": "t=iris.2;p=1;v=1;e=1",
+        "event": true
+      },
+      {
+        "input": "p=1;e=1;b=on,off",
+        "event": true
+      },
+      {
+        "input": "t=switch2.1",
+        "event": false
+      },
+      {
+        "input": "t=switch2.1;e=0",
+        "event": false
+      },
+      {
+        "input": "t=switch2.1;e",
+        "event": false
+      },
+      {
+        "input": "e=1",
+        "event": false
+      },
+      {
+        "input": "on,off;e=1",
+        "event": false
+      }
+    ],
+    "format": [
+      {
+        "input": {
+          "type": "switch2.1",
+          "event": true
+        },
+        "output": "t=switch2.1;e=1"
+      },
+      {
+        "input": {
+          "type": "light.1",
+          "view": true,
+          "ui": "on,off",
+          "event": true
+        },
+        "output": "t=light.1;v=1;b=on,off;e=1"
+      },
+      {
+        "input": {
+          "panel": true,
+          "event": true,
+          "broker": "ws://192.168.0.7:7777"
+        },
+        "output": "p=1;e=1;broker=ws://192.168.0.7:7777"
+      },
+      {
+        "input": {
+          "ui": "on,off",
+          "event": true
+        },
+        "output": "on,off"
+      },
+      {
+        "input": {
+          "type": "light.1",
+          "event": false
+        },
+        "output": "t=light.1"
       }
     ]
   }

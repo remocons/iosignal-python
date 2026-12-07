@@ -32,7 +32,7 @@ class FakeIO:
             h(body)
 
 
-def setup(mode):
+def setup(mode, ack_every=4096):
     """mode: 'fast' | 'refuse' (offset error after 3 frames) | 'stall' (no acks after 3 frames) | 'quota'."""
     io = FakeIO()
     s = ReplSession(io, "b", bytes(16), forward_secrecy=False)
@@ -51,6 +51,7 @@ def setup(mode):
             st["ops"].append(req["op"])
             if req["op"] == "put":
                 st["at"] = st["acked"] = 0
+                st["size"] = req["size"]
                 later(lambda: s.files._reply({"op": "put", "ok": True}))
             elif req["op"] == "close":
                 later(lambda: s.files._reply({"op": "close", "ok": True, "size": st["at"], "sha256": req["sha256"]}))
@@ -65,7 +66,8 @@ def setup(mode):
             if mode == "stall" and st["frames"] >= 3:
                 return
             st["at"] += len(data) - 4
-            if st["at"] - st["acked"] >= 4096:
+            st["most_in_flight"] = max(st.get("most_in_flight", 0), st["at"] - st["acked"])
+            if st["at"] - st["acked"] >= ack_every or st["at"] == st.get("size"):
                 st["acked"] = st["at"]
                 at = st["at"]
                 later(lambda: s.files._reply({"op": "ack", "at": at}))
@@ -112,6 +114,33 @@ class PutTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(took, 1.5)
         fast = [x for x in st["times"] if x < st["times"][0] + 0.05]
         self.assertGreaterEqual(len(fast), 7)  # the first 10 kB went at once
+
+    async def test_frame_limit(self):
+        # A small board (ESP8266) asks for frames of at most info.frame bytes: file pieces with their 4-byte offset,
+        # and REPL input, fit; a board without it gets the usual sizes.
+        s, st, io = setup("fast", ack_every=1024)  # as an ESP8266 acks
+        sizes = []
+        inner = s.send_frame
+
+        def record(kind, data=b"", sealer=None):
+            sizes.append((kind, len(data)))
+            return inner(kind, data, sealer)
+        s.send_frame = record
+        s.info = {"frame": 256}
+        await s.files.put("/x", bytes(5000), max_frames_per_sec=0, bulk_rate=0)
+        data_sizes = [n for k, n in sizes if k == DATA]
+        self.assertEqual(max(data_sizes), 256)
+        self.assertEqual(sum(n - 4 for n in data_sizes), 5000)
+        self.assertLessEqual(st["most_in_flight"], 8 * 256)
+        from iosignal.replproto import IN
+        s.sealer = object()
+        sizes.clear()
+        s.send(b"x" * 1000)
+        self.assertEqual([n for k, n in sizes if k == IN], [256, 256, 256, 232])
+        s2, st2, _ = setup("fast")
+        s2.info = {"mpy": "1.29.0"}
+        self.assertEqual(s2.frame_limit(), 0)
+        await s2.files.put("/x", bytes(3000), max_frames_per_sec=0, bulk_rate=0)
 
 
 def board_sending(s, data, pieces=None, gap=0.05, chunk=1536):

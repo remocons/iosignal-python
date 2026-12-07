@@ -23,6 +23,7 @@ copied from tutorials, which start at Timer(0), does not take it over; ``timer=`
 MicroPython only (machine.Timer, os.dupterm).
 """
 
+import gc
 import hashlib
 import io
 import json
@@ -40,8 +41,8 @@ from .replproto import (
     CLOSE, CLOSED, DATA, FS, FS_RES, IN, OPEN, OPEN_MAX_AGE_S, OPENED, OUT, Sealer, from_hex, session_key, session_key2, to_hex,
 )
 _POLL, _POLL_RD, _POLL_WR = 3, 0x0001, 0x0004
-FRAME = 900
-OUT_CAP = 4096
+FRAME = 1400         # REPL output bytes per frame (900 until 2026-12-05: fewer, fuller frames under a message quota)
+OUT_CAP = 16384      # REPL output waiting to go out (4096 until 2026-12-05, when output frames became paced)
 TX_CAP = 16384
 PING_MS, PONG_MS, HELLO_MS = 30000, 12000, 10000
 ACTIVE_PING_MS = 10000  # while sending: ping this long after the last PONG, though data keeps coming in
@@ -50,15 +51,54 @@ RECV = 4096          # bytes read per tick
 FS_ACK_EVERY = 4096  # put: ack after this many bytes written
 GET_CHUNK = 1536     # get: bytes per DATA frame
 GET_PER_TICK = 2     # get: frames per tick (keeps the REPL responsive)
-# Bulk pacing (2026-12-02): a get goes at full speed for its first BULK_FREE bytes, then at bulk_rate bytes/s, so
-# small files stay quick and big ones stay under the server's message quota (anonymous: 50/s on io.iosignal.net)
-# without losing pieces, and leave the broker to everyone else. "bulk_rate" in /iosignal.json, 0: no pacing.
-BULK_FREE = 10240
-BULK_RATE = 16384
+# Pacing (2026-12-02 for a get; 2026-12-05 for the whole link): the frames the board sends in bulk (the pieces of a
+# get and REPL output) share one budget for the connection: at most MSG_RATE frames a second (MSG_BURST at once
+# after a quiet second) and bulk_rate bytes a second as the server counts them (BULK_FREE at once), so a short
+# file or a line of output goes at once and a long one stays under a server's limits for one connection without
+# losing frames (a server drops what is over its limit and never sends it again; the service's anonymous limit
+# is 10 messages and 16 kB a second, and the board cannot ask what its own is). Everything else the board sends
+# (replies, $state, PING) is counted in the budget but never waits. Output that waits is joined into fuller
+# frames. "bulk_rate" and "msg_rate" in /iosignal.json; "bulk_rate": 0 turns pacing off.
+# Until 2026-12-05: 10240 bytes of each get at once, then 16384 data bytes/s (10.7 frames/s), output unpaced.
+BULK_FREE = 8192
+BULK_RATE = 12288
+MSG_RATE = 8
+MSG_BURST = 8
 PONG_PACKET = bytes([IOMsg.PONG])
 LINKLOG = "/linklog.txt"  # drops and reconnects (off with "linklog": false in /iosignal.json)
 LINKLOG_MAX = 4096
+EVENT_CHUNK = 128    # ESP8266: input bytes handed to the event-driven REPL per tick (its ring buffer holds 256)
 BUSY_MS = 8          # a tick that works longer makes the link rest as long, so it takes at most about half the CPU
+FRAME_IN = 0         # largest frame data (REPL input, a file piece with its offset) asked of controllers; 0: any
+FRAMES_PER_TICK = 0  # received frames handled per tick; 0: all that came in
+REST_MAX = 0         # longest rest after a busy tick, ms; 0: no limit (rest = 2 * the tick's time)
+MEM_FAILS = 3        # ticks in a row with a MemoryError before the link drops and reconnects
+if sys.platform == "esp8266":  # about 12 kB of heap left with the link up: no 4 kB blocks (2026-12-03)
+    FRAME_IN = 256   # a 1 kB frame needs 2-3 kB in one piece to open (pure Python Ascon), which this heap lacks
+    FS_ACK_EVERY = 1024  # put: opening a piece takes 50-100 ms, so controllers keep at most 2 kB in flight
+    RECV = 1024
+    FRAME = 900
+    OUT_CAP = 1024
+    TX_CAP = 4096
+    GET_CHUNK = 256
+    GET_PER_TICK = 1
+    # A logged-in board gets every frame in Boho ENC: one Ascon pass costs 50-270 ms here (160 MHz; twice that at
+    # 80), and a file piece needs two (ENC and the REPL seal). Handling all frames of a recv in one tick took
+    # seconds, the rest after it twice as long, and the PONG behind them came too late: "no reply to ping" in the
+    # middle of a 3 kB upload (2026-12-03). One frame per tick and short rests keep the socket read.
+    FRAMES_PER_TICK = 1
+    REST_MAX = 200
+    LINKLOG_MAX = 1024  # trimming reads the newer half in one piece
+    from . import ascon as _ascon
+    if _ascon.CMODULE:  # the step-0 firmware's C Ascon: a frame costs about 1 ms, not hundreds (2026-12-04)
+        # 64 kB through production, logged in, a main.py app running (18 kB free): frame 256 put 10-11 s, get
+        # 9.3 s; 512 with 20 ms rests put 5.5-5.9 s, get 3.9 s (the 16 kB/s bulk pacing). 1024 was faster still
+        # but its 2.3 kB blocks failed in the fragmented heap and the link dropped; 2 frames a tick lost a get.
+        FRAME_IN = 512
+        FS_ACK_EVERY = 2048
+        GET_CHUNK = 512
+        REST_MAX = 20
+    del _ascon
 
 
 class Term(io.IOBase):
@@ -66,17 +106,32 @@ class Term(io.IOBase):
 
     def __init__(self):
         self.inbuf = bytearray()
+        self.rpos = 0  # bytes of inbuf the REPL has read (ESP8266 reads one byte per call: no copy per byte)
         self.out = bytearray()
         self.active = False
         self.dropped = 0
+        # ESP8266: the REPL is event driven and reads this stream only after dupterm_notify, into a 256-byte
+        # ring buffer that drops what does not fit; the link lets it read EVENT_CHUNK bytes per tick.
+        self.event = sys.platform == "esp8266"
+        self.budget = 0
 
     def readinto(self, buf):
-        n = min(len(buf), len(self.inbuf))
-        if not n:
+        n = min(len(buf), len(self.inbuf) - self.rpos)
+        if self.event:
+            n = min(n, self.budget)
+            self.budget -= n
+        if n <= 0:
             return None
-        buf[:n] = self.inbuf[:n]
-        self.inbuf = self.inbuf[n:]
+        at = self.rpos
+        buf[:n] = memoryview(self.inbuf)[at:at + n]
+        self.rpos = at + n
+        if self.rpos == len(self.inbuf):
+            self.inbuf = bytearray()
+            self.rpos = 0
         return n
+
+    def pending(self):
+        return len(self.inbuf) - self.rpos
 
     def write(self, buf):
         n = len(buf)
@@ -85,12 +140,15 @@ class Term(io.IOBase):
             if n > room:
                 self.dropped += n - room
                 buf = buf[:room]
-            self.out += buf
+            try:
+                self.out += buf
+            except MemoryError:  # no block for the grown buffer: this output is lost, the program goes on
+                self.dropped += len(buf)
         return n
 
     def ioctl(self, req, arg):
         if req == _POLL:
-            return (_POLL_RD if arg & _POLL_RD and self.inbuf else 0) | (arg & _POLL_WR)
+            return (_POLL_RD if arg & _POLL_RD and self.pending() else 0) | (arg & _POLL_WR)
         return 0
 
     def feed(self, data):
@@ -102,15 +160,29 @@ class Term(io.IOBase):
     def interrupt(self):
         """Ctrl-C into running code: dupterm_notify reads up to the \\x03 and raises KeyboardInterrupt."""
         self.inbuf += b"\x03"
+        self.budget = self.pending()
         os.dupterm_notify(None)
+
+    def release(self):
+        """ESP8266: the next piece of input to the event-driven REPL (called at the end of a tick)."""
+        if self.pending():
+            self.budget = EVENT_CHUNK
+            os.dupterm_notify(None)
 
 
 class ReplLink:
+    # the pacing budget (see BULK_RATE): bytes and frames left, in thousandths (small ints only)
+    bulk_rate = BULK_RATE
+    msg_rate = MSG_RATE
+    pace_t = None
+    pace_b = pace_m = 0
+    out_turn = False  # the last paced frame was REPL output: a get in progress goes next
+
     def __init__(self, url, key, auth=None, period_ms=20, wifi=None, name=None, announce=True, txpower=None,
-                 wifi_mode=None, linklog=True, timer=None, bulk_rate=BULK_RATE):
+                 wifi_mode=None, linklog=True, timer=None, bulk_rate=BULK_RATE, plain=False, msg_rate=MSG_RATE):
         if url.startswith("cong://"):
             url = url[7:]
-        host, _, port = url.rpartition(":")
+        host, port = url.rsplit(":", 1)  # not rpartition: the ESP8266 build has no str.partition
         self.target = (host, int(port))
         self.auth = auth
         self.period_ms = period_ms
@@ -125,7 +197,12 @@ class ReplLink:
         self.tx_seq = self.rx_seq = 0
         self.seen_opens = {}          # cnonce -> unix seconds, for OPEN_MAX_AGE_S
         self.fs = None                # the file being sent or received
-        self.bulk_rate = int(bulk_rate or 0)  # bytes/s of a get past BULK_FREE; 0: as fast as the link goes
+        self.bulk_rate = int(bulk_rate or 0)  # bytes/s of paced frames (see BULK_RATE); 0: as fast as the link goes
+        self.msg_rate = int(msg_rate or MSG_RATE)  # paced frames a second
+        # Logged in without TLS, frames go plain both ways (JS encMode NO): only the login is encrypted. Saves the
+        # pure-Python Ascon of every frame (ESP8266). The REPL frames stay sealed with the REPL key; signals
+        # ($state, commands) can be read and changed on the way. A server with requireEncryption closes the link.
+        self.plain = bool(plain)
         self.wifi = wifi              # (ssid, password): the link brings Wi-Fi up itself; None: someone else does
         self.txpower = txpower        # Wi-Fi send power in dBm, e.g. 8.5; None: the chip's default (the most)
         self.wifi_mode = wifi_mode    # "b" (802.11b only: slow but reaches farther), "bg", "bgn"; None: as is
@@ -150,10 +227,15 @@ class ReplLink:
         self.eph = None               # (secret, public) X25519 ready for the next stage 2 open (made when idle)
         self.boho = None
         self.parser = None
+        self.inq = []                 # frames received but not handled yet (FRAMES_PER_TICK)
+        self.recv_size = RECV         # bytes asked of recv; smaller after a MemoryError (fragmented heap)
+        self.recv_good = 0            # reads since the last shrink
+        self.mem_fails = 0            # ticks in a row that ended in a MemoryError
         self.tx = b""
         self.intr = False
         self.after = b""
         self.next_try = 0
+        self.redirected = False  # this attempt already followed a redirect without a pause
         self.backoff = 1000
         self.opened_at = self.last_rx = self.ping_at = 0
         self.ping_queued = False      # a PING is still in self.tx: its wait starts when it has gone out
@@ -205,6 +287,21 @@ class ReplLink:
                 self.device.flush()
             if self.eph is None and self.ready and self.owner is None and self.base is not None and not self.tx:
                 self.eph = self._new_eph()  # ~0.5 s on an ESP32-S3: done while nobody waits for it; False: no X25519
+            self.mem_fails = 0
+        except MemoryError as e:
+            # Small boards (ESP8266 with a screen, 2026-12-03): one frame could not be handled (it is lost, the
+            # frames after it wait in inq). Reconnecting would log in again and take the same burst of retained
+            # messages, which failed twice in a row on a start; so drop only after MEM_FAILS ticks in a row.
+            gc.collect()  # first: even the error text needs memory
+            self.mem_fails += 1
+            try:
+                self.stats["memerr"] = self.stats.get("memerr", 0) + 1
+                self._error("tick MemoryError: %s" % e)
+            except MemoryError:
+                pass
+            if self.mem_fails >= MEM_FAILS:
+                self.mem_fails = 0
+                self._drop("low memory")
         except Exception as e:  # noqa: BLE001 - must never escape into the user's code
             self._error("tick %s: %s" % (type(e).__name__, e))
             self._drop("error")
@@ -212,9 +309,13 @@ class ReplLink:
         self.busy_us += spent_us
         spent = spent_us // 1000
         if spent > BUSY_MS:  # e.g. a file transfer: leave the main thread (the REPL, user code) as much time
-            self.rest_until = time.ticks_add(now, 2 * spent)
+            self.rest_until = time.ticks_add(now, min(2 * spent, REST_MAX) if REST_MAX else 2 * spent)
             self.stats["rests"] = self.stats.get("rests", 0) + 1
-        if self.intr:  # last: the KeyboardInterrupt is raised in the code that runs after this callback
+        if self.term.event and not self.intr:
+            self.term.release()
+        # Last, and with no jump after it (no else/elif): the VM raises a pending KeyboardInterrupt at the next
+        # jump, which must be in the code that runs after this callback, not here.
+        if self.intr:
             self.intr = False
             self.term.interrupt()
 
@@ -226,30 +327,60 @@ class ReplLink:
         if self.wlan is not None and not self.wlan.isconnected():
             self._drop("wifi lost")
             return
-        data = None
-        try:
-            data = self.sock.recv(RECV)
-        except OSError as e:
-            if e.args[0] not in (11, 115, 119):  # EAGAIN, EINPROGRESS, EALREADY
-                self._error("recv %s" % e)
-                self._drop("recv")
-                return
-        if data is not None:
-            if not data:
-                self._drop("closed by server")
-                return
-            self.stats["rx"] += 1
-            self.last_rx = now  # only a PONG answers a ping: commands coming in say nothing about the uplink
-            for frame in self.parser.feed(data):
-                self._packet(frame)
-                if self.sock is None:
+        frames = ()
+        if self.inq:  # frames left from an earlier recv go first; the socket waits
+            frames, self.inq = self.inq, []
+        else:
+            data = None
+            size = self.recv_size
+            while size:
+                try:
+                    data = self.sock.recv(size)  # MicroPython allocates the whole buffer first, even with no data
+                    size = 0
+                except MemoryError:
+                    # Small boards (ESP8266): no free block of this size (a fragmented heap: 10 kB free in pieces
+                    # under 1 kB with the relay button example, 2026-12-03; before, the link returned here on every
+                    # tick, never read again and never reconnected). Collect and ask for less from now on; if even
+                    # 64 bytes fail, the bytes wait in the socket and the checks below (ping, stall) still run, so a
+                    # board that cannot read any more reconnects instead of staying stuck.
+                    self.stats["lowmem"] = self.stats.get("lowmem", 0) + 1
+                    gc.collect()
+                    size = size // 4 if size > 64 else 0
+                    self.recv_size = max(64, size)
+                    self.recv_good = 0
+                except OSError as e:
+                    if e.args[0] not in (11, 115, 119):  # EAGAIN, EINPROGRESS, EALREADY
+                        self._error("recv %s" % e)
+                        self._drop("recv")
+                        return
+                    size = 0
+            if self.recv_size < RECV and data is not None:  # grow back slowly once reads work again
+                self.recv_good += 1
+                if self.recv_good >= 50:
+                    self.recv_size, self.recv_good = min(RECV, self.recv_size * 2), 0
+            if data is not None:
+                if not data:
+                    self._drop("closed by server")
                     return
+                self.stats["rx"] += 1
+                self.last_rx = now  # only a PONG answers a ping: commands coming in say nothing about the uplink
+                frames = self.parser.feed(data)
+        if FRAMES_PER_TICK and len(frames) > FRAMES_PER_TICK:
+            # the rest waits before any is handled, so a frame that fails (MemoryError) loses only itself
+            frames, self.inq = frames[:FRAMES_PER_TICK], frames[FRAMES_PER_TICK:]
+        for frame in frames:
+            self._packet(frame)
+            if self.sock is None:
+                return
         if self.owner and self.term.out:
-            while self.term.out and len(self.tx) < TX_CAP:
+            # during a get, output and file pieces take turns (output alone would use the whole budget)
+            while (self.term.out and len(self.tx) < TX_CAP
+                   and not (self.out_turn and self.fs and self.fs["mode"] == "get") and self._pace_ok()):
                 chunk = bytes(self.term.out[:FRAME])
                 self.term.out = self.term.out[FRAME:]
                 self._repl_send(OUT, chunk)
-            if self.term.dropped and len(self.tx) < TX_CAP:
+                self.out_turn = True
+            if self.term.dropped and len(self.tx) < TX_CAP and self._pace_ok():
                 self._repl_send(OUT, ("\r\n[... %d output bytes dropped ...]\r\n" % self.term.dropped).encode())
                 self.term.dropped = 0
         if self.fs is not None:
@@ -260,7 +391,7 @@ class ReplLink:
         if self.tx and time.ticks_diff(now, self.tx_moved_at) > STALL_MS:
             self._drop("send stall, %d bytes waiting" % len(self.tx))
             return
-        if self.ping_at and not self.ping_queued and time.ticks_diff(now, self.ping_at) > PONG_MS:
+        if self.ping_at and not self.ping_queued and not self.inq and time.ticks_diff(now, self.ping_at) > PONG_MS:
             self._drop("no reply to ping")
             return
         if not self.ping_at and self.ready and (
@@ -331,12 +462,14 @@ class ReplLink:
                 size = os.stat(self.linklog)[6]
             except OSError:
                 size = 0
-            if size > LINKLOG_MAX:  # keep the newer half
-                with open(self.linklog) as f:
-                    keep = f.read()[-(LINKLOG_MAX // 2):]
-                keep = keep[keep.find("\n") + 1:]
-                with open(self.linklog, "w") as f:
+            if size > LINKLOG_MAX:  # keep the newer half (read only that half: small heaps)
+                with open(self.linklog, "rb") as f:
+                    f.seek(size - LINKLOG_MAX // 2)
+                    keep = f.read()
+                keep = keep[keep.find(b"\n") + 1:]
+                with open(self.linklog, "wb") as f:
                     f.write(keep)
+                del keep
             with open(self.linklog, "a") as f:
                 f.write(line)
         except Exception as e:  # noqa: BLE001 - a full or read-only file system must not stop the link
@@ -369,6 +502,7 @@ class ReplLink:
                 self._error("wifi txpower %s" % e)
 
     def _retry(self, now):
+        self.redirected = False
         self.next_try = time.ticks_add(now, self.backoff)
         self.backoff = min(self.backoff * 2, 30000)
 
@@ -420,6 +554,7 @@ class ReplLink:
     def _online(self, s, now):
         self.sock = s
         self.parser = cong.Parser(65536)
+        self.inq = []
         self.tx = b""
         self.boho = None
         if self.auth:
@@ -468,6 +603,13 @@ class ReplLink:
         if self.announce and self.ready:
             self._publish(tag, text)
 
+    def device_event(self, text):
+        """The device's <cid>@event; False when not online (the device then keeps its event number)."""
+        if not (self.announce and self.ready):
+            return False
+        self._publish("@event", text)
+        return True
+
     def _publish_state(self):
         if not (self.announce and self.ready) or self.device is not None:
             return
@@ -512,13 +654,42 @@ class ReplLink:
         self._retry(time.ticks_ms())
 
     def _send(self, packet, encrypt=True, ping=False):
-        if encrypt and self.boho is not None and self.boho.is_authorized:
+        if encrypt and not self.plain and self.boho is not None and self.boho.is_authorized:
             packet = self.boho.encrypt_session(packet)
         if not self.tx:
             self.tx_moved_at = time.ticks_ms()  # the stall clock starts with the first waiting byte
         if not ping and packet != PONG_PACKET:
             self.sent_since_pong = True
+        self._charge(len(packet))
         self.tx += cong.pack(packet)
+
+    # ---- pacing (see BULK_RATE)
+
+    def _charge(self, n):
+        """Counts a message of n bytes that goes to the server, whatever it is."""
+        if self.bulk_rate and self.pace_t is not None:
+            # a debt of at most a second: the board's own code may send faster than the budget
+            self.pace_b = max(self.pace_b - n * 1000, -self.bulk_rate * 1000)
+            self.pace_m = max(self.pace_m - 1000, -self.msg_rate * 1000)
+
+    def _pace_ok(self):
+        """True when a paced frame (a get piece, REPL output) may go now."""
+        if not self.bulk_rate:
+            return True
+        now = time.ticks_ms()
+        if self.pace_t is None:
+            self.pace_b, self.pace_m = BULK_FREE * 1000, MSG_BURST * 1000
+        else:
+            dt = min(time.ticks_diff(now, self.pace_t), 1000)
+            self.pace_b = min(BULK_FREE * 1000, self.pace_b + self.bulk_rate * dt)
+            self.pace_m = min(MSG_BURST * 1000, self.pace_m + self.msg_rate * dt)
+        self.pace_t = now
+        return self.pace_b > 0 and self.pace_m >= 1000
+
+    def _bulk_data_rate(self):
+        """File bytes a second of a long get, for the controller's time estimate (info.bulk)."""
+        wire = GET_CHUNK + 51  # a piece as the server counts it: offset, seal, tag and header
+        return min(self.bulk_rate, self.msg_rate * wire) * GET_CHUNK // wire
 
     def _flush(self):
         if not self.tx or self.sock is None:
@@ -558,6 +729,8 @@ class ReplLink:
                     self._send(req, False)
         elif t == IOMsg.AUTH_RES:
             if self.boho is not None and self.boho.verify_auth_res(p):
+                if self.plain:  # ENC_MODE (0xC7) NO, encrypted so the server takes it; older servers ignore it
+                    self._send(self.boho.encrypt_session(b"\xc7\x00"), False)
                 self._send(bytes([IOMsg.CID_REQ]), False)
             else:
                 self._drop("login refused")
@@ -590,6 +763,7 @@ class ReplLink:
                         fn(s.tag, value)
                     except Exception as e:  # noqa: BLE001 - the board's code must not stop the link
                         self._error("listener %s: %s" % (s.tag, e))
+                        print("iosignal: listener %s: %s: %s" % (s.tag, type(e).__name__, e))  # else it fails unseen
         elif t == IOMsg.PING:
             self._send(PONG_PACKET, False)
         elif t == IOMsg.PONG:
@@ -602,8 +776,11 @@ class ReplLink:
             if hp:
                 self.target = hp
                 self.addr = None
-                self.backoff = 0
+                again = self.redirected
                 self._drop("redirect")
+                if not again:  # go there at once; a second redirect in a row waits (two servers may point at each other)
+                    self.redirected = True
+                    self.next_try = time.ticks_ms()
         elif t == IOMsg.AUTH_CLEAR:
             self.auth = None
             self._drop("auth clear")
@@ -639,6 +816,7 @@ class ReplLink:
         self.session = None
         self.term.active = False
         self.term.inbuf = bytearray()
+        self.term.rpos = 0
         self.after = b""
 
     def _repl(self, packet):
@@ -713,7 +891,9 @@ class ReplLink:
         gc.collect()
         info = {"mpy": "%d.%d.%d" % sys.implementation.version[:3], "machine": os.uname().machine,
                 "mem_free": gc.mem_free(), "mode": "timer", "timer": self.timer_id,
-                "bulk": [BULK_FREE, self.bulk_rate]}
+                "bulk": [BULK_FREE, self._bulk_data_rate()]}
+        if FRAME_IN:
+            info["frame"] = FRAME_IN
         body = {"v": 2 if b_pub else 1, "cnonce": to_hex(cnonce), "bnonce": to_hex(bnonce), "info": info}
         if b_pub:
             body["b"] = to_hex(b_pub)
@@ -725,7 +905,8 @@ class ReplLink:
     def _new_eph():
         try:
             from .x25519 import public
-        except ImportError:
+            pow(2, 3, 5)  # the ESP8266 build has no 3-arg pow (no big integers): stage 1 only
+        except (ImportError, NotImplementedError):
             return False
         secret = os.urandom(32)
         return secret, public(secret)
@@ -857,7 +1038,7 @@ class ReplLink:
         for _ in range(GET_PER_TICK):
             if len(self.tx) > TX_CAP // 2:
                 return
-            if self.bulk_rate and fs["at"] >= BULK_FREE and not self._bulk_ok(fs):
+            if not self._pace_ok():
                 return
             chunk = fs["f"].read(GET_CHUNK)
             if not chunk:
@@ -867,19 +1048,8 @@ class ReplLink:
                 return
             fs["h"].update(chunk)
             self._repl_send(DATA, fs["at"].to_bytes(4, "little") + chunk)
+            self.out_turn = False
             fs["at"] += len(chunk)
-            if "tk" in fs:
-                fs["tk"] -= len(chunk) * 1000
-
-    def _bulk_ok(self, fs):
-        """Token bucket in byte-milliseconds (small ints only): room for the next chunk at bulk_rate."""
-        now = time.ticks_ms()
-        if "tk" not in fs:
-            fs["tk"], fs["t"] = 0, now
-        cap = 2 * GET_CHUNK * 1000
-        fs["tk"] = min(cap, fs["tk"] + self.bulk_rate * min(time.ticks_diff(now, fs["t"]), 1000))
-        fs["t"] = now
-        return fs["tk"] >= GET_CHUNK * 1000
 
 
 def _now_s():
@@ -904,10 +1074,10 @@ def last_timer():
 
 
 def start(url, key, auth=None, period_ms=20, wifi=None, name=None, announce=True, txpower=None, wifi_mode=None,
-          linklog=True, timer=None, bulk_rate=BULK_RATE):
+          linklog=True, timer=None, bulk_rate=BULK_RATE, plain=False, msg_rate=MSG_RATE):
     """Starts the link and returns at once; the REPL keeps the main thread. ``key``: the REPL key
     (bytes, 32 recommended). None: no remote REPL (no dupterm, @repl refused), the board can still be a device."""
     global link
     link = ReplLink(url, key, auth, period_ms, wifi, name, announce, txpower, wifi_mode, linklog,
-                    timer, bulk_rate).start()
+                    timer, bulk_rate, plain, msg_rate).start()
     return link

@@ -131,6 +131,13 @@ class ReplSession:
         self.info = body["info"]
         self.changed.set()
 
+    def frame_limit(self) -> int:
+        """The largest frame data the board takes (``info.frame``, small boards such as the ESP8266); 0: any."""
+        try:
+            return max(0, int((self.info or {}).get("frame") or 0))
+        except (TypeError, ValueError):
+            return 0
+
     def send_frame(self, kind, data=b"", sealer=None):
         self.tx_seq += 1
         packet = (sealer or self.sealer).seal(kind, self.tx_seq, data)
@@ -169,7 +176,8 @@ class ReplSession:
             self._in.clear()
             self.send_frame(IN, data)
             return
-        self._in.extend(data[i:i + IN_CHUNK] for i in range(0, len(data), IN_CHUNK))
+        size = min(IN_CHUNK, self.frame_limit()) if self.frame_limit() else IN_CHUNK
+        self._in.extend(data[i:i + size] for i in range(0, len(data), size))
         self._drain_in()
 
     def _drain_in(self):
@@ -267,6 +275,9 @@ class Files:
         Past ``bulk_free`` bytes it goes at ``bulk_rate`` bytes/s (bulk pacing, as the board's get and the web IDE).
         The upload stops at once on a quota notice or a refusal from the board, and after ``stall`` seconds
         without an ack; the board then gets an abort and drops its .part file."""
+        if self.s.frame_limit():
+            chunk = max(16, min(chunk, self.s.frame_limit() - 4))  # 4 bytes of offset go with each piece
+            window = min(window, 8 * self.s.frame_limit())         # a slow board: its PONG must not wait long
         quota = {}
 
         def on_server(body):

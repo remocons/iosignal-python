@@ -5,7 +5,10 @@ import unittest
 from _path import iosignal  # noqa: F401
 from iosignal import mbp
 from iosignal.boho import Boho
-from iosignal.client import AuthError, IOSignal, PingError, RpcError, reconnect_delay
+from iosignal.client import (
+    AuthError, Caps, DeliverError, IOSignal, PingError, RpcError, SignalCode, cid_req_packet, decode_signal_from,
+    reconnect_delay, rx_skipped_size, server_caps, signal_req_packet, signal_res,
+)
 from iosignal.protocol import IOMsg, PayloadType, State, decode_signal, encode_payload, signal_packet
 
 
@@ -16,6 +19,7 @@ class FakeTransport:
         self.closed = False
         self.boho = None  # server-side session when logged in
         self.cid = None
+        self.caps = 0  # agreed in CID_REQ
 
     async def send(self, data):
         if self.closed:
@@ -44,7 +48,8 @@ class FakeTransport:
 
 
 class FakeServer:
-    """Enough of the iosignal server: hello, CID, idKey login (key = ID), signals, subscriptions, ping, calls."""
+    """Enough of the iosignal server: hello, CID, idKey login (key = ID), signals, subscriptions, ping, calls,
+    capabilities (``caps``: what this server has; 0 is a server from before them)."""
 
     def __init__(self, auth=True, hello=True, answer=True):
         self.auth, self.hello, self.answer = auth, hello, answer
@@ -55,6 +60,10 @@ class FakeServer:
         self.next_cid = 0
         self.refuse = 0
         self.stall_sends = False
+        self.caps = 7  # SIGNAL_RESULT | SENDER | RX_SKIP_NOTICE
+        self.route_direct = True  # 'cid@topic' signals reach that connection (a subclass may route itself)
+        self.reserved = {}  # resume: id 6 bytes -> (cid, key), given with CID_KEY when caps has RESUME (8)
+        self.resume_tries = 0
 
     async def connect(self, url):
         self.urls.append(url)
@@ -80,7 +89,30 @@ class FakeServer:
             if t.cid is None:
                 self.next_cid += 1
                 t.cid = f"?a{self.next_cid}"
+            # Capabilities: only a CID_REQ of 9 bytes gets SERVER_CAPS, before CID_RES.
+            t.caps = int.from_bytes(data[5:9], "little") & self.caps if len(data) >= 9 else 0
+            if len(data) >= 9 and self.caps:
+                t.push(bytes([IOMsg.SERVER_CAPS]) + t.caps.to_bytes(4, "little"))
             t.push(bytes([IOMsg.CID_RES]) + t.cid.encode())
+            if t.caps & 8 and t.boho is None:
+                rid = bytes([self.next_cid]) * 6
+                key = ("k%d" % self.next_cid).ljust(22, "x")
+                self.reserved[rid] = (t.cid, key)
+                t.push(bytes([IOMsg.CID_KEY]) + rid + key.encode())
+        elif kind == IOMsg.AUTH_REQ and data[1] == 0x3F:  # resume: '?' | id 6 | 0
+            self.resume_tries += 1
+            b = t.challenge_boho
+            entry = self.reserved.get(bytes(data[2:8]))
+            res = None
+            if entry is not None:
+                b.set_key(entry[1])
+                res = b.verify_auth_req(data)
+            if res is None:
+                t.inbox.put_nowait(bytes([IOMsg.AUTH_FAIL]))
+            else:
+                t.inbox.put_nowait(res)
+                t.boho = b
+                t.cid = entry[0]
         elif kind == IOMsg.AUTH_REQ:
             b = t.challenge_boho
             login = b.id8_of(data).rstrip(b"\x00")
@@ -107,11 +139,47 @@ class FakeServer:
                 body, status = "TEST_FAIL", 200
             t.push(mbp.pack(mbp.u8("#t", IOMsg.RESPONSE_MBP), mbp.u8("status", status), mbp.u16("mid", req["mid"]),
                             mbp.value("body", body)))
+        elif kind == IOMsg.SIGNAL_REQ:
+            if t.caps & 1:
+                self.signal_req(t, data)
         elif kind == IOMsg.SIGNAL:
+            if self.route_direct:
+                self.direct(t, data)
             sig = decode_signal(data)
             # Echo channel: what is sent to "echo" comes back on "echo-back".
             if sig.tag == "echo":
                 t.push(signal_packet("echo-back", sig.type, data[3 + data[1]:]))
+
+    def direct(self, t, signal):
+        """'cid@topic' goes to that connection as '@topic', with the sender when the receiver asked (SENDER)."""
+        tag = signal[2:2 + signal[1]].decode()
+        cid, at, topic = tag.partition("@")
+        to = next((c for c in self.conns if c.cid == cid), None) if at and cid else None
+        if to is None:
+            return False
+        body = bytes([1 + len(topic)]) + b"@" + topic.encode() + signal[2 + signal[1]:]
+        if to.caps & 2:
+            to.push(bytes([IOMsg.SIGNAL_FROM, len(t.cid)]) + t.cid.encode() + body)
+        else:
+            to.push(bytes([IOMsg.SIGNAL]) + body)
+        return True
+
+    def signal_req(self, t, data):
+        """[SIGNAL_REQ][mid u16 LE] + a SIGNAL without its type byte. 'silent…' tags get no answer."""
+        signal = bytes([IOMsg.SIGNAL]) + data[3:]
+        tag = signal[2:2 + signal[1]].decode()
+        if tag.startswith("silent"):
+            return
+        if "@" in tag:
+            code, count = (0, 1) if self.direct(t, signal) else (1, 0)
+        elif tag.startswith("$"):
+            code, count = 5, 0
+        elif tag == "odd":
+            code, count = 99, 0  # a code this client does not know
+        else:
+            count = self.subscribed.count(tag)
+            code = 0 if count else 2
+        t.push(bytes([IOMsg.SIGNAL_RES]) + data[1:3] + bytes([code]) + count.to_bytes(2, "little"))
 
     def drop_all(self):
         for t in list(self.conns):
@@ -246,6 +314,393 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RpcError) as slow:
             await io.call("svc", "slow")
         self.assertEqual("timeout", str(slow.exception))
+
+    async def test_capabilities_are_agreed_in_cid_req(self):
+        server = FakeServer()
+        io = self.make(server)
+        self.assertEqual(Caps.SIGNAL_RESULT | Caps.SENDER | Caps.RX_SKIP_NOTICE | Caps.RESUME, io.want_caps)
+        self.assertEqual(0, io.caps)
+        io.open()
+        await io.ready()
+        req = next(d for _, d in server.received if d[0] == IOMsg.CID_REQ)
+        self.assertEqual(bytes([0xC1, 0, 0, 0, 0, 15, 0, 0, 0]), req)
+        self.assertEqual(7, io.caps)
+        self.assertEqual([True, True, True, False, False, True, False],
+                         [io.can("SIGNAL_RESULT"), io.can("SENDER"), io.can("RX_SKIP_NOTICE"), io.can("RESUME"),
+                          io.can("NOPE"), io.can(Caps.SENDER), io.can(Caps.RESUME)])
+        io.close()
+        self.assertEqual(0, io.caps)  # of one connection
+        await io.wait_for(State.READY, timeout=2)
+        await until(lambda: io.caps == 7)
+
+    async def test_resume_takes_the_anonymous_cid_back(self):
+        server = FakeServer()
+        server.caps = 15
+        io = self.make(server)
+        states = []
+        io.on_event("state", states.append)
+        got = []
+        io.listen("echo-back", got.append)
+        io.open()
+        cid = await io.ready()
+        self.assertFalse(io.resumed)
+        await until(lambda: io._resume is not None)
+        self.assertTrue(io.can("RESUME"))
+        self.assertFalse(io.is_authorized)
+
+        server.drop_all()
+        await io.wait_for(State.CLOSED, timeout=2)
+        await io.wait_for(State.READY, timeout=2)
+        self.assertEqual(cid, io.cid)
+        self.assertTrue(io.resumed)
+        self.assertEqual(1, server.resume_tries)
+        self.assertTrue(io.is_authorized)  # for Boho: the session may be encrypted
+        self.assertIsNone(io.auth_id)
+        # No login state was shown, and the connection works (encrypted both ways here).
+        self.assertFalse({State.AUTH_REQ, State.AUTH_RES, State.AUTH_FAIL} & set(states))
+        io.signal("echo", "after")
+        await until(lambda: got)
+        self.assertEqual("after", got[0].text)
+
+        # The server forgot: refused without an error or a login state, a new CID and a new key.
+        server.reserved.clear()
+        server.drop_all()
+        await io.wait_for(State.CLOSED, timeout=2)
+        await io.wait_for(State.READY, timeout=2)
+        self.assertNotEqual(cid, io.cid)
+        self.assertFalse(io.resumed)
+        self.assertFalse(io.is_authorized)
+        self.assertEqual(2, server.resume_tries)
+        self.assertFalse({State.AUTH_REQ, State.AUTH_RES, State.AUTH_FAIL} & set(states))
+        await until(lambda: io._resume is not None)
+        self.assertEqual([], [e for e in self.errors if not isinstance(e, ConnectionError)])  # only our drops
+
+        # A wrong key is refused the same way.
+        io._resume = (io._resume[0], "z" * 22)
+        second = io.cid
+        server.drop_all()
+        await io.wait_for(State.CLOSED, timeout=2)
+        await io.wait_for(State.READY, timeout=2)
+        self.assertNotEqual(second, io.cid)
+        self.assertFalse(io.resumed)
+
+    async def test_resume_is_not_tried_without_the_capability_or_with_a_login(self):
+        server = FakeServer()
+        server.caps = 15
+        io = self.make(server)
+        io.want_caps = 7
+        io.open()
+        await io.ready()
+        await asyncio.sleep(0.05)
+        self.assertIsNone(io._resume)  # not asked: no key
+        self.assertEqual({}, server.reserved)
+
+        member = self.make(server)
+        member.auth("dev", "dev")
+        member.open()
+        self.assertEqual("dev", await member.ready())
+        await asyncio.sleep(0.05)
+        self.assertIsNone(member._resume)
+        server.drop_all()
+        await member.wait_for(State.CLOSED, timeout=2)
+        await member.wait_for(State.READY, timeout=2)
+        self.assertEqual(("dev", False, 0), (member.cid, member.resumed, server.resume_tries))
+
+    async def test_login_on_a_resumed_connection_uses_a_new_one(self):
+        server = FakeServer()
+        server.caps = 15
+        io = self.make(server)
+        io.open()
+        cid = await io.ready()
+        await until(lambda: io._resume is not None)
+        server.drop_all()
+        await io.wait_for(State.CLOSED, timeout=2)
+        await io.wait_for(State.READY, timeout=2)
+        self.assertEqual((cid, True), (io.cid, io.resumed))
+        connections = len(server.urls)
+        io.login("dev", "dev")
+        await until(lambda: io.cid == "dev" and io.state == State.READY)
+        self.assertEqual(connections + 1, len(server.urls))
+        self.assertFalse(io.resumed)
+        self.assertIsNone(io._resume)
+        self.assertEqual("dev", io.auth_id)
+
+    async def test_asking_for_no_capabilities_sends_the_old_cid_req(self):
+        server = FakeServer()
+        io = self.make(server)
+        io.want_caps = 0
+        io.open()
+        await io.ready()
+        self.assertEqual([bytes([0xC1])], [d for _, d in server.received if d[0] == IOMsg.CID_REQ])
+        self.assertEqual(0, io.caps)
+        with self.assertRaises(DeliverError) as e:
+            await io.deliver("room", 1)
+        self.assertEqual("UNSUPPORTED", e.exception.code)
+
+    async def test_capabilities_are_what_both_sides_have(self):
+        server = FakeServer()
+        server.caps = Caps.SENDER | Caps.RESUME
+        io = self.make(server)
+        io.want_caps = Caps.SIGNAL_RESULT | Caps.SENDER
+        io.open()
+        await io.ready()
+        self.assertEqual(Caps.SENDER, io.caps)  # RESUME was not asked for
+        one = self.make(FakeServer())
+        one.want_caps = Caps.SIGNAL_RESULT
+        one.open()
+        await one.ready()
+        self.assertEqual(Caps.SIGNAL_RESULT, one.caps)
+
+    async def test_an_older_server_agrees_to_nothing(self):
+        server = FakeServer()
+        server.caps = 0  # reads the first five bytes of CID_REQ and sends no SERVER_CAPS
+        io = self.make(server)
+        io.auth("dev1", "dev1").open()
+        await io.ready()
+        self.assertEqual(0, io.caps)
+        self.assertTrue(io.signal("echo", "still works"))
+        with self.assertRaises(DeliverError) as e:
+            await io.deliver("room", 1)
+        self.assertEqual("UNSUPPORTED", e.exception.code)
+
+    async def test_presence(self):
+        server = FakeServer()
+        io = self.make(server)
+        with self.assertRaises(ValueError):
+            io.presence("")
+        with self.assertRaises(ValueError):
+            io.presence("cid@x")
+        with self.assertRaises(TypeError):
+            io.presence("room", "not a function")
+        changes = []
+        room = io.presence("room", lambda c: changes.append((sorted(c.members), c.joined, c.left, c.count, c.complete)))
+        self.assertEqual((set(), 0, False), (room.members, room.count, room.complete))
+        io.open()
+        await io.ready()
+        await until(lambda: "room$who" in server.subscribed)
+        self.assertNotIn("room", server.subscribed)  # not the channel itself
+        conn = next(iter(server.conns))
+
+        async def who(text, tag="room$who"):
+            n = len(server.received)
+            conn.push(signal_packet(tag, *encode_payload(text)))
+            io.ping()  # in order behind the pushed signal
+            await until(lambda: len(server.received) > n)
+            await asyncio.sleep(0.01)
+
+        await who("=a,b")
+        await who("&c")  # the list goes on
+        await who("+d")
+        await who("+d")  # already there
+        await who("-a")
+        await who("-zz")  # not there
+        await who("+e,f")
+        self.assertEqual([
+            (["a", "b"], [], [], 2, True), (["a", "b", "c"], [], [], 3, True), (["a", "b", "c", "d"], ["d"], [], 4, True),
+            (["a", "b", "c", "d"], [], [], 4, True), (["b", "c", "d"], [], ["a"], 3, True),
+            (["b", "c", "d"], [], [], 3, True), (["b", "c", "d", "e", "f"], ["e", "f"], [], 5, True),
+        ], changes)
+        self.assertEqual(({"b", "c", "d", "e", "f"}, 5, True), (room.members, room.count, room.complete))
+        # Not for the handler: an empty value, an unknown first character, a bad number, not text.
+        del changes[:]
+        for bad in ("", "?x", "*", "*-1", "*1.5", "*x"):
+            await who(bad)
+        conn.push(signal_packet("room$who", *encode_payload(b"=x")))
+        await who("=")  # nobody
+        self.assertEqual([([], [], [], 0, True)], changes)
+        # Over the server's maxList: only the number, then single changes move it.
+        del changes[:]
+        await who("*600")
+        await who("+x")
+        await who("-x")
+        await who("-y")
+        self.assertEqual([([], [], [], 600, False), (["x"], ["x"], [], 601, False), ([], [], ["x"], 600, False),
+                          ([], [], [], 599, False)], changes)
+        await who("=a")
+        self.assertEqual((["a"], [], [], 1, True), changes[-1])
+
+        # Two watchers of one channel share the subscription; stop() of the last one drops it.
+        other = io.presence("room")
+        await who("+b")
+        self.assertEqual(({"b"}, 1, False), (other.members, other.count, other.complete))  # it saw no list yet
+        del changes[:]
+        room.stop()
+        room.stop()  # twice is fine
+        await who("+c")
+        self.assertEqual([], changes)
+        self.assertEqual({"b", "c"}, other.members)
+        self.assertIn("room$who", io.subscriptions)
+        other.stop()
+        self.assertNotIn("room$who", io.subscriptions)
+        await until(lambda: any(d[0] == IOMsg.UNSUBSCRIBE and b"room$who" in d for _, d in server.received))
+        # A tag the program subscribed itself stays subscribed; a coroutine handler runs as a task.
+        io.subscribe("#lobby$who")
+        seen = []
+
+        async def later(change):
+            seen.append(change.count)
+
+        lobby = io.presence("#lobby", later)
+        await who("=a,b,c", "#lobby$who")
+        self.assertEqual([3], seen)
+        lobby.stop()
+        self.assertIn("#lobby$who", io.subscriptions)
+        self.assertEqual([], self.errors)
+
+    async def test_presence_list_comes_again_after_a_reconnect(self):
+        server = FakeServer()
+        io = self.make(server)
+        room = io.presence("room")
+        io.open()
+        await io.ready()
+        next(iter(server.conns)).push(signal_packet("room$who", *encode_payload("=a,b")))
+        await until(lambda: room.count == 2)
+        del server.subscribed[:]
+        server.drop_all()
+        await until(lambda: "room$who" in server.subscribed)  # subscribed again by itself
+        next(iter(server.conns)).push(signal_packet("room$who", *encode_payload("=c")))
+        await until(lambda: room.members == {"c"})
+        self.assertEqual((1, True), (room.count, room.complete))
+
+    async def test_deliver(self):
+        server = FakeServer()
+        a, b = self.make(server, call_timeout=0.1), self.make(server)
+        with self.assertRaises(DeliverError) as e:
+            await a.deliver("room", 1)  # not connected
+        self.assertEqual("CONNECTION_CLOSED", e.exception.code)
+        got = []
+        b.on("@ask", got.append)
+        b.listen("room", lambda s: None)
+        a.open()
+        b.open()
+        await a.ready()
+        await b.ready()
+        await until(lambda: server.subscribed == ["room"])
+
+        self.assertEqual(1, await a.deliver(b.cid + "@ask", "hello", 2))
+        req = next(d for _, d in server.received if d[0] == IOMsg.SIGNAL_REQ)
+        mid = req[1] | req[2] << 8
+        self.assertEqual(bytes([0xD1, mid & 0xFF, mid >> 8]) + signal_packet(b.cid + "@ask", PayloadType.MJSON,
+                                                                           b'["hello",2]')[1:], req)
+        await until(lambda: got)
+        self.assertEqual(("@ask", ["hello", 2]), (got[0].tag, got[0].args))
+        self.assertEqual(1, await a.deliver("room"))  # a channel: its subscribers; an empty payload
+        for tag, code in (("?nobody@ask", "NO_TARGET"), ("empty-room", "NO_SUBSCRIBER"), ("$own", "DENIED"),
+                          ("odd", "ERROR"), ("silent", "TIMEOUT")):
+            with self.assertRaises(DeliverError) as e:
+                await a.deliver(tag, "x")
+            self.assertEqual(code, e.exception.code, tag)
+        with self.assertRaises(DeliverError) as e:
+            await a.deliver("silent", "x", timeout=0.01)
+        self.assertEqual("TIMEOUT", e.exception.code)
+        self.assertEqual({}, a._deliveries)
+        with self.assertRaises(ValueError):
+            await a.deliver("x" * 256)
+
+        # Message IDs are shared with call(): the answers do not cross.
+        results = await asyncio.gather(a.call("svc", "echo", 1), a.deliver(b.cid + "@ask", 1), a.call("svc", "echo", 2))
+        self.assertEqual([{"args": [1]}, 1, {"args": [2]}], [results[0].body, results[1], results[2].body])
+
+        a.max_message_bytes, a._quota_told = 100, True
+        with self.assertRaises(DeliverError) as e:
+            await a.deliver("room", b"x" * 200)
+        self.assertEqual("TOO_BIG", e.exception.code)
+        a.max_message_bytes = None
+
+        pending = asyncio.ensure_future(a.deliver("silent", "late", timeout=5))
+        await asyncio.sleep(0.01)
+        a.close()
+        with self.assertRaises(DeliverError) as e:
+            await pending
+        self.assertEqual("CONNECTION_CLOSED", e.exception.code)
+        with self.assertRaises(DeliverError) as e:
+            await a.deliver(b.cid + "@ask", "late")
+        self.assertEqual("CONNECTION_CLOSED", e.exception.code)
+        self.assertEqual([], self.errors)
+
+    async def test_deliver_on_a_logged_in_connection(self):
+        server = FakeServer()
+        io = self.make(server)
+        io.auth("dev1", "dev1").open()
+        await io.ready()
+        self.assertEqual(7, io.caps)
+        note = []
+        io.on("@note", lambda s: note.append((io.from_cid, s.from_cid, s.text)))
+        self.assertEqual(1, await io.deliver("dev1@note", "to myself"))
+        await until(lambda: note)
+        self.assertEqual([("dev1", "dev1", "to myself")], note)
+        with self.assertRaises(DeliverError) as e:
+            await io.deliver("nobody@note", "x")
+        self.assertEqual("NO_TARGET", e.exception.code)
+
+    async def test_a_direct_signal_names_its_sender(self):
+        server = FakeServer()
+        asker, answerer, plain = self.make(server), self.make(server), self.make(server)
+        plain.want_caps = 0
+        for io in (asker, answerer, plain):
+            io.open()
+            await io.ready()
+        during, later, signals = [], [], []
+
+        def on_ask(signal):
+            during.append(answerer.from_cid)
+            answerer.signal(answerer.from_cid + "@answer", signal.text + "!")
+
+        async def slow(signal):  # a coroutine handler: a task, started after the dispatch returned
+            await asyncio.sleep(0.02)
+            later.append((answerer.from_cid, asker.from_cid))
+
+        answerer.on("@ask", on_ask)
+        answerer.on("@ask", slow)
+        answerer.on("@", lambda s: during.append(answerer.from_cid))
+        answerer.on_event("direct", lambda s: (during.append(answerer.from_cid), signals.append(s)))
+        answers = []
+        asker.on("@answer", answers.append)
+        asker.signal(answerer.cid + "@ask", "why")
+        await until(lambda: answers and later)
+        self.assertEqual(("@answer", "why!", answerer.cid), (answers[0].tag, answers[0].text, answers[0].from_cid))
+        self.assertEqual([asker.cid] * 3, during)
+        self.assertEqual([(asker.cid, None)], later)
+        self.assertEqual(asker.cid, signals[0].from_cid)  # stays with the signal
+        self.assertEqual([None, None], [answerer.from_cid, asker.from_cid])  # outside a handler
+
+        # A receiver that did not ask gets the plain SIGNAL: the same signal, no sender.
+        seen = []
+        plain.on("@ask", lambda s: seen.append((plain.from_cid, s.from_cid, s.tag, s.text)))
+        asker.signal(plain.cid + "@ask", "why")
+        await until(lambda: seen)
+        self.assertEqual([(None, None, "@ask", "why")], seen)
+
+        # A channel signal has no sender, and neither has a connection opened from a direct handler.
+        room = []
+        answerer.listen("echo-back", lambda s: room.append((answerer.from_cid, s.from_cid)))
+        answerer.on("@again", lambda s: answerer.open())
+        asker.signal(answerer.cid + "@again")
+        await asyncio.sleep(0.02)
+        await answerer.ready()
+        await until(lambda: server.subscribed.count("echo-back") >= 2)
+        answerer.signal("echo", "x")
+        await until(lambda: room)
+        self.assertEqual([(None, None)], room)
+        self.assertEqual([], self.errors)
+
+    async def test_rx_skipped_event(self):
+        server = FakeServer()
+        io = self.make(server)
+        sizes = []
+        io.on_event("rx_skipped", sizes.append)
+        io.open()
+        await io.ready()
+        conn = next(iter(server.conns))
+        conn.push(bytes([IOMsg.RX_SKIPPED, 0x9D, 0x01, 0, 0]))
+        conn.push(bytes([IOMsg.RX_SKIPPED, 1]))  # truncated: ignored
+        conn.push(bytes([IOMsg.SERVER_CAPS, 1]))
+        conn.push(bytes([IOMsg.SIGNAL_RES, 1, 0]))
+        conn.push(bytes([IOMsg.SIGNAL_FROM, 9, 65]))
+        await io.ping_server()
+        self.assertEqual([413], sizes)
+        self.assertEqual(7, io.caps)
+        self.assertEqual([], self.errors)
 
     async def test_pending_call_fails_when_connection_closes(self):
         server = FakeServer()
@@ -553,6 +1008,32 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: iam and ss)
         self.assertEqual({"ip": "1.2.3.4"}, iam[0])
         self.assertEqual("plain", ss[0])
+
+    def test_capability_packets(self):
+        self.assertEqual(b"\xc1", cid_req_packet())
+        self.assertEqual(b"\xc1", cid_req_packet(0, 160))
+        self.assertEqual(bytes([0xC1, 0, 0, 0, 0, 7, 0, 0, 0]), cid_req_packet(7))
+        self.assertEqual(bytes([0xC1, 0xA0, 0, 0, 0, 4, 0, 0, 0]), cid_req_packet(Caps.RX_SKIP_NOTICE, 160))
+        self.assertEqual(bytes([0xC1, 4, 3, 2, 1, 0x0F, 0, 0, 0x80]), cid_req_packet(0x8000000F, 0x01020304))
+        self.assertEqual(0x80000007, server_caps(bytes([0xC8, 7, 0, 0, 0x80])))
+        self.assertIsNone(server_caps(bytes([0xC8, 7, 0, 0])))
+        self.assertEqual(0x01020304, rx_skipped_size(bytes([0xC9, 4, 3, 2, 1])))
+        self.assertIsNone(rx_skipped_size(bytes([0xC9])))
+        self.assertEqual(bytes([0xD1, 0x34, 0x12, 4]) + b"room" + bytes([1]) + b"hi\x00",
+                         signal_req_packet(0x1234, signal_packet("room", *encode_payload("hi"))))
+        self.assertEqual((0x1234, 2, 0x0201), signal_res(bytes([0xD8, 0x34, 0x12, 2, 1, 2])))
+        self.assertIsNone(signal_res(bytes([0xD8, 0x34, 0x12, 2, 1])))
+        self.assertEqual(["OK", "NO_TARGET", "NO_SUBSCRIBER", "TOO_BIG", "RATE_LIMITED", "DENIED", "BAD_TAG"],
+                         [SignalCode(n).name for n in range(7)])
+        self.assertEqual((0xC8, 0xC9, 0xD7, 0xD8, 0xD1), (IOMsg.SERVER_CAPS, IOMsg.RX_SKIPPED, IOMsg.SIGNAL_FROM,
+                                                         IOMsg.SIGNAL_RES, IOMsg.SIGNAL_REQ))
+        packet = bytes([0xD7, 3]) + b"?ab" + bytes([4]) + b"@ask" + bytes([1]) + b"why\x00"
+        signal = decode_signal_from(packet)
+        self.assertEqual(("?ab", "@ask", PayloadType.TEXT, b"why"), (signal.from_cid, signal.tag, signal.type, signal.data))
+        self.assertEqual("", decode_signal_from(bytes([0xD7, 0, 1]) + b"@" + bytes([0])).from_cid)
+        for cut in (packet[:1], packet[:4], packet[:6], packet[:9]):
+            self.assertIsNone(decode_signal_from(cut), cut)
+        self.assertIsNone(decode_signal(signal_packet("room", 0)).from_cid)
 
     def test_reconnect_delay(self):
         self.assertEqual(0.5, reconnect_delay(0, 0.5))

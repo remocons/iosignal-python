@@ -5,6 +5,9 @@ client. Runs on CPython 3.10+ and MicroPython 1.28+ (plain ints, ``int.from_byte
 The state is a 40-byte bytearray (five 64-bit words, little-endian). The permutation runs as native code on
 MicroPython boards that have the native emitter (``ascon_fast``, viper on 32-bit halves: no big integers), and as
 the pure Python ``_permute`` on five ints elsewhere (CPython, ports without viper).
+A firmware with the ``_ascon`` C module (firmware/usermod/ascon, the setup page's ESP8266 image since 2026-12-03)
+runs encrypt, decrypt and cxof128 there instead, once it gives the known answers (``CMODULE``); the Python
+functions stay as ``_py_encrypt``, ``_py_decrypt``, ``_py_cxof128``.
 """
 
 __all__ = ["encrypt", "decrypt", "cxof128"]
@@ -81,18 +84,33 @@ def _native_ok(fn):
 
 
 try:
-    from .ascon_fast import permute as _native
+    import _ascon
 
-    if not _native_ok(_native):
-        raise ValueError("ascon_fast gives wrong results here")
+    # ascon-c LWC_AEAD_KAT_128_128.txt Count = 34 and LWC_CXOF_KAT_128_512.txt Count = 1 (first 16 bytes)
+    _k = bytes(range(16))
+    _c, _t = _ascon.encrypt(_k, bytes(range(16, 32)), b"\x20", b"")
+    CMODULE = (_c + _t == bytes.fromhex("E8DD576ABA1CD3E6FC704DE02AEDB79588")
+               and _ascon.cxof128(b"", 16, b"") == bytes.fromhex("4F50159EF70BB3DAD8807E034EAEBD44")
+               and _ascon.decrypt(_k, bytes(range(16, 32)), _c, b"", _t) == b"\x20")
+    del _k, _c, _t
+except Exception:  # noqa: BLE001 - no C module in this firmware (CPython, official MicroPython images)
+    CMODULE = False
 
-    def _perm(st, rounds):
-        _native(st, 12 - rounds)
+_perm = _permute_bytes
+NATIVE = False
+if not CMODULE:  # the C module does the whole AEAD/CXOF: no need for the viper permutation (and its RAM)
+    try:
+        from .ascon_fast import permute as _native
 
-    NATIVE = True
-except Exception:  # noqa: BLE001 - CPython, a port without the native emitter, or a failed self-check
-    _perm = _permute_bytes
-    NATIVE = False
+        if not _native_ok(_native):
+            raise ValueError("ascon_fast gives wrong results here")
+
+        def _perm(st, rounds):
+            _native(st, 12 - rounds)
+
+        NATIVE = True
+    except Exception:  # noqa: BLE001 - CPython, a port without the native emitter, or a failed self-check
+        pass
 
 _AEAD_IV_B = _AEAD_IV.to_bytes(8, "little")
 _CXOF_IV_B = _CXOF_IV.to_bytes(8, "little")
@@ -211,3 +229,8 @@ def cxof128(data, out_length, custom=b""):
             _perm(st, 12)
         out += st[0:8]
     return bytes(out[:out_length])
+
+
+_py_encrypt, _py_decrypt, _py_cxof128 = encrypt, decrypt, cxof128
+if CMODULE:
+    encrypt, decrypt, cxof128 = _ascon.encrypt, _ascon.decrypt, _ascon.cxof128

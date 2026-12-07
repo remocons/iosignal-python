@@ -98,6 +98,21 @@ class IOSignal:
     def subscriptions(self) -> list[str]:
         return self.run(lambda: self.aio.subscriptions)
 
+    @property
+    def caps(self) -> int:
+        """Capabilities agreed with the server on this connection (``iosignal.client.Caps`` bits). Ask for
+        fewer with ``io.set("want_caps", ...)`` before the connection opens."""
+        return self.aio.caps
+
+    def can(self, name: str | int) -> bool:
+        return self.aio.can(name)
+
+    @property
+    def from_cid(self) -> str | None:
+        """The sender's CID inside a handler of a direct signal (they run on the client's thread), when the
+        server tells it; None anywhere else. A Signal taken from a queue carries it as ``Signal.from_cid``."""
+        return self.aio.from_cid
+
     def __getattr__(self, name: str) -> Any:
         # Plain attributes of the asyncio client (url, auth_id, quota_level, check_period, ...).
         if name.startswith("_") or name == "aio":
@@ -204,6 +219,15 @@ class IOSignal:
         q: queue.Queue = queue.Queue()
         return q, q.put
 
+    def presence(self, channel: str, handler: Callable | None = None) -> _client.Presence:
+        """Who is on a channel (``<channel>$who``), as the asyncio client's :meth:`presence`. The handler runs
+        on the client's thread; ``members`` is replaced or changed there, so copy it (``set(p.members)``)
+        before iterating in another thread. ``stop()`` may be called from any thread."""
+        p = self.run(lambda: self.aio.presence(channel, handler))
+        stop = p.stop
+        p.stop = lambda: self.run(stop)
+        return p
+
     def subscribe(self, tags: str) -> bool:
         return self.run(lambda: self.aio.subscribe(tags))
 
@@ -234,6 +258,11 @@ class IOSignal:
         """Blocking round trip to the server in milliseconds; raises PingError like the asyncio client."""
         return self.wait(self.aio.ping_server(timeout))
 
+    def deliver(self, tag: str, *values: Any, timeout: float | None = None) -> int:
+        """Blocking :meth:`signal` with the server's answer: the number of connections reached; raises
+        DeliverError like the asyncio client."""
+        return self.wait(self.aio.deliver(tag, *values, timeout=timeout))
+
     def call(self, target: str, topic: str, *args: Any, timeout: float | None = None) -> _client.RpcResponse:
         """Blocking remote call; raises RpcError like the asyncio client."""
         return self.wait(self.aio.call(target, topic, *args, timeout=timeout))
@@ -250,3 +279,8 @@ class IOSignal:
 
     def command(self, device: _devices.DeviceInfo | str, cmd: str) -> bool:
         return self.run(lambda: _devices.command(self.aio, device, cmd))
+
+    def deliver_command(self, device: _devices.DeviceInfo | str, cmd: str, timeout: float | None = None) -> bool | None:
+        """Blocking :func:`iosignal.devices.deliver_command`: True handed to the device, False no such CID
+        online, None when the server tells no result (or a group)."""
+        return self.wait(_devices.deliver_command(self.aio, device, cmd, timeout))

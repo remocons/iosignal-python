@@ -17,6 +17,10 @@ handling applies (on, off, toggle, ``all=0|1`` on channel keys, ``key=value``, a
 like simulate.js). ``on_change(device)`` runs when the state changed. The board answers every command with
 its ``$state``. Callbacks run in the link's timer callback: keep them short (set pins, no sleeps).
 
+Momentary events (a button press, motion): ``board.device(..., events=True)`` puts ``e=1`` into ``$ui`` and
+``device.event("press", "b1")`` sends ``press=b1;n=<0..255>`` on ``<cid>@event`` (not retained; the number goes
+up by one with every event). An event does not change the state.
+
 Runs on MicroPython and CPython (no re, typing, dataclasses; key order kept in a list).
 """
 
@@ -41,25 +45,30 @@ except ImportError:  # CPython
         return a - b
 
 
-def _alpha(c):
-    return "a" <= c <= "z" or "A" <= c <= "Z"
-
-
+# The key checks read byte values, not characters: indexing or iterating a str makes one-character strings,
+# which MicroPython interns, and on an ESP8266 whose table of interned names is full that fails ("allocating
+# 640 bytes"): all=1 and all=0 failed that way on the Remocon8266 relay app (2026-12-03).
 def _key_ok(k):
     """^[A-Za-z_][A-Za-z0-9_-]{0,31}$ (ASCII, as the JS rules)."""
-    if not k or len(k) > 32:
+    b = k.encode() if isinstance(k, str) else b""
+    if not b or len(b) > 32:
         return False
-    if not (_alpha(k[0]) or k[0] == "_"):
-        return False
-    for c in k[1:]:
-        if not (_alpha(c) or "0" <= c <= "9" or c in "_-"):
+    for i in range(len(b)):
+        c = b[i]
+        if not (65 <= c <= 90 or 97 <= c <= 122 or c == 95 or (i and (48 <= c <= 57 or c == 45))):
             return False
     return True
 
 
 def _is_channel(k):
     """A channel key for all=0|1: r or s and one or two digits (r1, s8; devices.is_channel_key)."""
-    return 2 <= len(k) <= 3 and k[0] in "rs" and all("0" <= c <= "9" for c in k[1:])
+    b = k.encode()
+    if not 2 <= len(b) <= 3 or b[0] not in (114, 115):  # r, s
+        return False
+    for i in range(1, len(b)):
+        if not 48 <= b[i] <= 57:
+            return False
+    return True
 
 
 def clean(text):
@@ -73,7 +82,7 @@ def format_name(name, group=""):
     return name + ":" + group if group else name
 
 
-def format_ui(type="", buttons="", panel=False, view=False, repl=True):  # noqa: A002
+def format_ui(type="", buttons="", panel=False, view=False, repl=True, event=False):  # noqa: A002
     parts = ["t=" + clean(type or BOARD_TYPE)]
     if panel:
         parts.append("p=1")
@@ -81,9 +90,32 @@ def format_ui(type="", buttons="", panel=False, view=False, repl=True):  # noqa:
         parts.append("v=1")
     if buttons:
         parts.append("b=" + clean(buttons))
+    if event:  # never the first key: t= always is
+        parts.append("e=1")
     if repl:
         parts.append("r=1")
     return ";".join(parts)
+
+
+def format_event(name, value="", n=None):
+    """``press=b1;n=17`` (devices.format_event); "" when the name is not 1..15 of a-z0-9 or the value is over
+    23 bytes or has ';' or a control character. Bytes are checked, not characters (see _key_ok)."""
+    b = name.encode() if isinstance(name, str) else b""
+    if not 1 <= len(b) <= 15:
+        return ""
+    for c in b:
+        if not (97 <= c <= 122 or 48 <= c <= 57):
+            return ""
+    value = "true" if value is True else "false" if value is False else "" if value is None else str(value)
+    b = value.encode()
+    if len(b) > 23:
+        return ""
+    for c in b:
+        if c < 32 or c == 59 or c == 127:
+            return ""
+    if value:
+        name = name + "=" + value
+    return name if n is None else "%s;n=%d" % (name, n & 255)
 
 
 class State:
@@ -128,17 +160,20 @@ class State:
         cmd = str(command).strip()
         if cmd == "?":  # asks for the state only (the apps' check)
             return False
-        if cmd in ("on", "off"):
-            return self.put("on", "1" if cmd == "on" else "0")
-        if cmd == "toggle":
-            return self.put("on", "0" if self.values.get("on") == "1" else "1")
+        channels = [k for k in self.keys if _is_channel(k) and self.values[k] in ("0", "1")]
+        if cmd in ("on", "off", "toggle"):  # the key on, or without it the only channel (r1 of a relay1.1)
+            key = "on"
+            if key not in self.values and channels:
+                if len(channels) > 1:
+                    return False
+                key = channels[0]
+            return self.put(key, "1" if cmd == "on" or (cmd == "toggle" and self.values.get(key) != "1") else "0")
         if "=" in cmd:
             i = cmd.find("=")
             key, value = cmd[:i].strip(), cmd[i + 1:].strip()
             if not _key_ok(key) or ";" in value:
                 return False
             if key == "all":
-                channels = [k for k in self.keys if _is_channel(k) and self.values[k] in ("0", "1")]
                 if not channels or value not in ("0", "1"):
                     return False
                 changed = False
@@ -151,7 +186,7 @@ class State:
 
 class Device:
     def __init__(self, name, type="", state=None, buttons="", panel=None, view=None,  # noqa: A002
-                 on_command=None, on_change=None, group=""):
+                 on_command=None, on_change=None, group="", events=False):
         if name is None:  # no name of its own: a logged-in board keeps the name the server registered (announce)
             self.name = None
         else:
@@ -166,6 +201,8 @@ class Device:
             raise ValueError("state text over %d bytes" % STATE_MAX)
         self.on_command = on_command
         self.on_change = on_change
+        self.events = events    # $ui e=1, and event() sends <cid>@event
+        self.event_n = 0
         self.link = None
         self.repl = True  # the link has the remote REPL ($ui r=1); set by the link
         self.commands = 0
@@ -174,7 +211,19 @@ class Device:
         self._sent_at = None
 
     def ui(self):
-        return format_ui(self.type, self.buttons, bool(self.panel), bool(self.view), self.repl)
+        return format_ui(self.type, self.buttons, bool(self.panel), bool(self.view), self.repl, bool(self.events))
+
+    def event(self, name, value=""):
+        """A momentary event on ``<cid>@event``: ``event("press", "b1")`` sends ``press=b1;n=17``. The number
+        goes up by one with every event sent and wraps after 255. False when it was not sent: no
+        ``events=True``, not online, or a bad name or value."""
+        if not self.events or self.link is None:
+            return False
+        text = format_event(name, value, self.event_n)
+        if not text or not self.link.device_event(text):
+            return False
+        self.event_n = (self.event_n + 1) & 255
+        return True
 
     def get(self, key, default=None):
         return self.state.get(key, default)
