@@ -835,13 +835,14 @@ class IOSignal:
 
     def signal_e2e(self, tag: str, data: bytes | str, key: str | bytes) -> bool:
         """Sends ``data`` sealed with an E2E key the server never sees (JS ``signal_e2e``): only a receiver with
-        the key opens it, with :meth:`decrypt_e2e`. As in JS, only from a logged-in connection."""
-        if not self.is_authorized:
-            return False
+        the key opens it, with :meth:`decrypt_e2e`. An anonymous connection sends it too, once ready (as in JS):
+        the data is sealed, but without TLS the tag is readable. False when it could not be queued."""
+        if not self.is_authorized and self.state != State.READY:
+            return False  # still logging in: the tag would go out in plain text
         tag_bytes = encode_tag(tag)
         if tag.startswith("@") and self.cid:
             encode_tag(self.cid + tag)
-        secret = self._boho.encrypt_e2e(data.encode() if isinstance(data, str) else bytes(data), key)
+        secret = (self._boho or Boho()).encrypt_e2e(data.encode() if isinstance(data, str) else bytes(data), key)
         header = bytes([IOMsg.SIGNAL_E2E, len(tag_bytes)]) + tag_bytes + bytes([PayloadType.BINARY])
         if not self.is_encrypted:
             return self._send_raw(header + secret)

@@ -84,7 +84,7 @@ asyncio.run(main())
 ## TCP and E2E signals
 
 - A `cong://host:port` address connects over TCP. Logged in, it is encrypted with Boho (Ascon), and a TCP switcher redirect is followed: `IOSignal("cong://io.iosignal.net:55488")`.
-- `io.signal_e2e(tag, data, key)` seals data with a key the server never sees (logged-in connections only). A received `Signal` with `e2e` True opens with `io.decrypt_e2e(sig.data, key)` (None for a wrong key or a forgery).
+- `io.signal_e2e(tag, data, key)` seals data with a key the server never sees (up to 0.3.1 logged-in connections only; on an anonymous connection without TLS the tag stays readable). A received `Signal` with `e2e` True opens with `io.decrypt_e2e(sig.data, key)` (None for a wrong key or a forgery).
 
 ## Devices
 

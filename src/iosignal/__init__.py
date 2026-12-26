@@ -17,4 +17,4 @@ __all__ = [
     "RpcResponse",
     "IOMsg", "PayloadType", "Signal", "State",
 ]
-__version__ = "0.3.1"
+__version__ = "0.3.2"
