@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2 (2026-12-26)
+
+- `signal_e2e()` also sends from an anonymous connection, once it is ready (it returned False before). The data is
+  sealed as before; without TLS the tag is readable on the network.
+- Boards: the package is the same as 0.3.1.
+
 ## 0.3.1 (2026-12-08)
 
 - Boards: `mip` installs precompiled `.mpy` files (`mpy/`). With the sources of 0.3.0 an ESP32-C3 had no memory left

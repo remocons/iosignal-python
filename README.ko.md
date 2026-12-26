@@ -84,7 +84,7 @@ asyncio.run(main())
 ## TCP와 E2E 시그널
 
 - 주소가 `cong://host:port`면 TCP로 붙습니다. 로그인하면 Boho(Ascon)로 암호화하고, TCP 스위처의 redirect도 따라갑니다: `IOSignal("cong://io.iosignal.net:55488")`.
-- `io.signal_e2e(tag, data, key)`는 서버가 모르는 키로 봉해 보냅니다(로그인한 연결에서만). 받은 `Signal.e2e`가 True면 `io.decrypt_e2e(sig.data, key)`로 엽니다(다른 키나 위조면 None).
+- `io.signal_e2e(tag, data, key)`는 서버가 모르는 키로 봉해 보냅니다(0.3.1까지는 로그인한 연결에서만. 익명 연결에 TLS가 없으면 태그는 보입니다). 받은 `Signal.e2e`가 True면 `io.decrypt_e2e(sig.data, key)`로 엽니다(다른 키나 위조면 None).
 
 ## 장치
 
