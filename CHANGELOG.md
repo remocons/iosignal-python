@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 (2026-12-29)
+
+- **Security, boards: a board without a REPL key now has an open remote REPL. Before, no key meant off.** Anyone who
+  finds the board (a search on the same network, or its CID) can read and change its files and run code on it, and read
+  the Wi-Fi password and device key stored on it. **Before you update a board that has no key**, put one on it
+  (`tools/mpy_repl_key.py` or the USB setup page), or add `"repl": false` to `/iosignal.json` to keep the remote REPL
+  off. Boards with a key are not affected. The board prints a line at start when it is open.
+- `iosignal-repl --open` opens a board without a REPL key.
+- A REPL key of hex digits only that is odd or shorter than 32 digits is an error now; it was taken as a passphrase.
+- Boards take the time from the IOSignal server instead of NTP, and follow it while connected.
+- Boards turn off their own Wi-Fi access point at start (`"ap": true` in `/iosignal.json` keeps it).
+- Devices and boards: a command the device does not know leaves the state unchanged (before, it was kept as `last`),
+  and each command is answered with one `$state`, also when `on_command` calls `set()`.
+- Boards: `board.unsubscribe(tag, fn)`; `board.subscribe` also passes JSON values, as text. A board that is not a
+  device answers commands and `?` with `$state`.
+- Boards: after a short connection the pause before the next try keeps growing; it starts over after 30 s online.
+
 ## 0.3.2 (2026-12-26)
 
 - `signal_e2e()` also sends from an anonymous connection, once it is ready (it returned False before). The data is

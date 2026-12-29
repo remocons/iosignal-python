@@ -5,7 +5,8 @@
 The key (XXXXXXXXXXXXXXXXXXXXXXXXX, 125 random bits, src/iosignal/replkey.py) is written to the host file
 with mode 0600, and its bytes as hex to the board through a private temporary file that is deleted right after
 the copy. The web IDE and iosignal-repl take the text as it is. It is never printed and never sent through a server.
-The board turns the remote REPL on only when /repl.json has a key.
+With a key in /repl.json only that key opens the board's remote REPL. Without one ANYONE who finds the board can open it,
+unless /iosignal.json has "repl": false (off).
 """
 
 import json

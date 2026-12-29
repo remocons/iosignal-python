@@ -4,10 +4,11 @@ import asyncio
 import os
 import sys
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from iosignal import cong  # noqa: E402
+from iosignal import cong, mclient  # noqa: E402
 from iosignal.boho import Boho  # noqa: E402
 from iosignal.mclient import Client  # noqa: E402
 from iosignal.protocol import IOMsg, State, signal_packet  # noqa: E402
@@ -72,6 +73,40 @@ async def until(predicate, timeout=3.0):
         if asyncio.get_running_loop().time() > end:
             raise AssertionError("condition not met")
         await asyncio.sleep(0.01)
+
+
+class MClientTimeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_quiet_client_asks_for_the_server_time(self):
+        """Only encrypted packets carry the server's time; a client that only sends asks for one now and then."""
+        asked = []
+
+        async def serve(reader, writer):
+            s = Boho()
+            s.set_key("key")
+            writer.write(cong.pack(s.server_time_nonce()))
+            parser = cong.Parser(4096)
+            while chunk := await reader.read(4096):
+                for p in parser.feed(chunk):
+                    if p[0] == IOMsg.CID_REQ:
+                        writer.write(cong.pack(s.encrypt_session(bytes([IOMsg.CID_RES]) + b"abc")))
+                    elif not s.is_authorized:
+                        writer.write(cong.pack(s.verify_auth_req(p)))
+                    elif p[0] == IOMsg.ENC:
+                        asked.append(s.decrypt_session(p))
+            writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        io = Client("cong://127.0.0.1:%d" % server.sockets[0].getsockname()[1], auth=("dev", "key"))
+        io.watch_period = 0.02
+        with unittest.mock.patch.object(mclient, "TIME_MS", 50):
+            task = asyncio.get_running_loop().create_task(io.run())
+            try:
+                await until(lambda: len(asked) >= 2)
+            finally:
+                io.stop()
+                task.cancel()
+                server.close()
+        self.assertEqual(bytes([IOMsg.SUBSCRIBE_REQ, 0, 0, 0, 8]) + b"abc@time", asked[-1])
 
 
 class MClientKeepAliveTest(unittest.IsolatedAsyncioTestCase):

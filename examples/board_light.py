@@ -1,7 +1,7 @@
 # example: kind=main; title=전등 장치 (light.1); pins=LED 8; about=보드가 전등 장치가 되어 앱에서 켜고 끕니다. 기본은 ESP32-C3 SuperMini(GPIO 8); title_en=Light device (light.1); pins_en=LED 8; about_en=The board becomes a light you turn on and off from the apps. Default: ESP32-C3 SuperMini (GPIO 8)
 # main.py for a MicroPython board: the board starts its IOSignal link and becomes a light.1 device.
 # Copy it to the board as /main.py (web IDE "Run as main.py" / "main.py로 실행", iosignal-repl put, or mpremote). In apps
-# (remocon.kr, IOSignal Desktop) it shows as a light with on/off; the web IDE still finds the board
+# (remocon.kr, app.iosignal.net) it shows as a light with on/off; the web IDE still finds the board
 # ($ui t=light.1;r=1).
 #
 # The built-in LED by board (LED_PIN, LED_ON):

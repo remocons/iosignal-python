@@ -41,8 +41,8 @@ CASES = [
     ("r1=0;r2=1;name=x", "all=1", "r1=1;r2=1;name=x", True), ("r1=0;r2=1", "all=0", "r1=0;r2=0", True),
     ("r1=0", "all=2", "r1=0", False), ("on=1", "all=1", "on=1", False), ("s1=1;S2=0", "all=0", "s1=0;S2=0", True),
     ("h1=0;b1=1;r1=0", "all=1", "h1=0;b1=1;r1=1", True), ("led1=0;led2=1", "all=1", "led1=0;led2=1", False),
-    ("on=0", "beep", "on=0;last=beep", True), ("on=0", "9x=1", "on=0", False), ("on=0", "a=b;c", "on=0", False),
-    ("on=0", "x" * 40, "on=0;last=" + "x" * 32, True), ("", "=1", "", False),
+    ("on=0", "beep", "on=0", False), ("on=0", "9x=1", "on=0", False), ("on=0", "a=b;c", "on=0", False),
+    ("on=0", "x" * 40, "on=0", False), ("on=0", "?", "on=0", False), ("", "=1", "", False),
 ]
 for start, cmd, want, changed in CASES:
     st = mdevice.State(start)
@@ -115,6 +115,26 @@ d.flush()
 check((len(sent) - n, sent[-1][1]), (2, "on=0;level=40"), "burst: then one reply with the latest state")
 d.flush()
 check(len(sent) - n, 2, "burst: nothing owed after that")
+
+# set() inside on_command (the clock example): one $state, the answer, with what it set; also after an error
+def setter(cmd, dev):
+    dev.set(inv="1" if dev.get("inv") == "0" else "0")
+    if cmd == "bad":
+        raise ValueError("script")
+    return True
+
+
+c = mdevice.Device("x", state="inv=0", on_command=setter)
+c.link = FakeLink()
+for cmd, want in (("invert", "inv=1"), ("bad", "inv=0")):
+    n = len(sent)
+    c.command(cmd)
+    later()
+    c.flush()
+    check(sent[n:], [("@$state", want)], "one answer: " + cmd)
+n = len(sent)
+c.set(inv="1")  # outside a command it still sends at once
+check(sent[n:], [("@$state", "inv=1")], "set after a command")
 
 announced = []
 d2 = mdevice.Device("팬:거실", type="fan.1", state="on=0;speed=3", view={"kind": "fan"})

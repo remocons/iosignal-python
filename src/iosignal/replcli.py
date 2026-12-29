@@ -14,6 +14,7 @@ Options and environment:
     -k/--key KEY      REPL_KEY          the REPL key: hex, XXXXXXXXXXXXXXXXXXXXXXXXX or a passphrase (or a file that holds it)
                       REPL_KEY_FILE     a key file; default ~/.iosignal/repl-<board>.key
     -b/--board CID    IOSIGNAL_BOARD    default: the only micropython.1 board found on this network
+    --open                              a board with no REPL key: anyone can open it
 
 The key is looked up in that order: -k, REPL_KEY, REPL_KEY_FILE, ~/.iosignal/repl-<board>.key. Without one,
 it is asked for on the terminal (not echoed). A key given with -k stays in the shell history; REPL_KEY or the
@@ -118,10 +119,16 @@ async def open_session(io, args):
                 "no micropython.1 board found on this network" if not found else
                 "found: " + ", ".join("%s (%s)" % (d.id, d.name) for d in found)))
         board = found[0].id
-    key = await asyncio.to_thread(key_for, board, args.key, _prompt(board))  # a prompt must not stop the client
+    if getattr(args, "open", False):
+        from .replproto import OPEN_KEY
+        print("note: %s has an open REPL (no REPL key): anyone who finds it can run code on it" % board, file=sys.stderr)
+        key = OPEN_KEY
+    else:
+        key = await asyncio.to_thread(key_for, board, args.key, _prompt(board))  # a prompt must not stop the client
     s = ReplSession(io, board, key)
     if not await s.open(timeout=8):
-        raise CliError("board %s did not answer (offline, wrong key, or not this board)" % board)
+        raise CliError("board %s did not answer (offline, wrong key, or not this board%s)" % (
+            board, "; --open reaches only a board set up with no REPL key" if getattr(args, "open", False) else ""))
     return s
 
 
@@ -425,6 +432,7 @@ def parser():
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     p.add_argument("-s", "--server", default=os.environ.get("IOSIGNAL_SERVER", DEFAULT_SERVER))
     p.add_argument("-k", "--key", default=None, help="REPL key (hex, 25 base32 symbols, or a passphrase), or a file holding it")
+    p.add_argument("--open", action="store_true", help="no REPL key: a board that has none (anyone can open it)")
     p.add_argument("-b", "--board", default=os.environ.get("IOSIGNAL_BOARD"), help="board CID")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("find")

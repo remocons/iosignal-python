@@ -1,7 +1,7 @@
 # example: kind=main; title=iris RGB 조명 (iris.2); pins=LED 4, 버튼 1·2; about=iris 보드의 RGB LED 4개를 앱에서 하나씩 색상·밝기로 제어합니다; title_en=iris RGB light (iris.2); pins_en=LED 4, buttons 1·2; about_en=The four RGB LEDs of an iris board, each with its own color and brightness from the apps
 # main.py for the iris board (ESP32-C3, four WS2812 LEDs on GPIO 4, buttons on GPIO 1 and 2): the board
 # becomes an iris.2 device, the same screen and state as the Arduino example iris-rgb. In the apps
-# (remocon.kr, IOSignal Desktop) the card has an on/off switch, an all-LED hue and brightness, and a hue and
+# (remocon.kr, app.iosignal.net) the card has an on/off switch, an all-LED hue and brightness, and a hue and
 # brightness for each LED.
 #
 # Commands (<cid>@): on, off, toggle, h=0..359 and b=0..100 (all four LEDs), h1..h4 and b1..b4 (one LED).

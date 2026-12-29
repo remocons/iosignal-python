@@ -9,7 +9,8 @@
 - asks for the device login key (not shown) and writes /device.json through a private temporary file
   that is deleted right after; the key is never printed
 
-Wi-Fi (tools/mpy_wifi_setup.py) and the REPL key (tools/mpy_repl_key.py) have their own tools.
+Wi-Fi (tools/mpy_wifi_setup.py) and the REPL key (tools/mpy_repl_key.py) have their own tools. Until a REPL key is
+put on, ANYONE who finds the board can open its remote REPL (2026-12-13); --no-repl turns it off.
 """
 
 import argparse
@@ -65,7 +66,9 @@ def main() -> int:
     mpremote(args.port, "cp", *files, ":lib/iosignal/")
     print("package: %d files in /lib/iosignal/" % len(files))
 
-    cfg = {"server": args.server, "repl": not args.no_repl}
+    cfg = {"server": args.server}
+    if args.no_repl:
+        cfg["repl"] = False
     if args.id:
         cfg["id"] = args.id
     if args.name:
@@ -93,6 +96,9 @@ def main() -> int:
     else:
         mpremote(args.port, "exec", "import os\ntry:\n os.remove('/device.json')\nexcept OSError:\n pass")
     print("done. Wi-Fi: tools/mpy_wifi_setup.py, REPL key: tools/mpy_repl_key.py, then reset the board.")
+    if not args.no_repl:
+        print("note: without a REPL key anyone who finds this board can open its remote REPL; put one on with "
+              "tools/mpy_repl_key.py")
     return 0
 
 

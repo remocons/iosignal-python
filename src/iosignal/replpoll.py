@@ -33,19 +33,24 @@ import sys
 import time
 
 import machine
+import select  # here, not in _connect_check: an ESP8266 looks for it in its file systems each time (55 ms a tick)
 
 from . import cong
-from .boho import Boho
+from .boho import _EPOCH_OFFSET_MS, SERVER_TIME_NONCE_SIZE, Boho, _now_ms
 from .protocol import IOMsg, decode_signal, encode_payload, encode_tag, signal_packet
 from .replproto import (
-    CLOSE, CLOSED, DATA, FS, FS_RES, IN, OPEN, OPEN_MAX_AGE_S, OPENED, OUT, Sealer, from_hex, session_key, session_key2, to_hex,
+    CLOSE, CLOSED, DATA, FS, FS_RES, IN, OPEN, OPEN_KEY, OPEN_MAX_AGE_S, OPENED, OUT, Sealer, from_hex, session_key, session_key2, to_hex,
 )
 _POLL, _POLL_RD, _POLL_WR = 3, 0x0001, 0x0004
+TIME_MS = 120000     # no server time (an encrypted packet from the server) for this long: ask for one. An ESP8266 keeps time by
+# its RC oscillator with a rate measured once, when the clock is set: it was 60 s off after 15 minutes to 8 hours.
+STEADY_MS = 30000    # online this long: the next drop is retried after 1 s; sooner, the pause keeps growing (to 30 s)
 FRAME = 1400         # REPL output bytes per frame (900 until 2026-12-05: fewer, fuller frames under a message quota)
 OUT_CAP = 16384      # REPL output waiting to go out (4096 until 2026-12-05, when output frames became paced)
 TX_CAP = 16384
 PING_MS, PONG_MS, HELLO_MS = 30000, 12000, 10000
 ACTIVE_PING_MS = 10000  # while sending: ping this long after the last PONG, though data keeps coming in
+STATE_ANSWER_MS = 300  # a board (not a device) answers commands with $state at most this often
 STALL_MS = 10000        # data waiting to go out and not one byte sent for this long: the uplink is stuck
 RECV = 4096          # bytes read per tick
 FS_ACK_EVERY = 4096  # put: ack after this many bytes written
@@ -214,13 +219,13 @@ class ReplLink:
         self.announce = announce      # answer #search and publish $name/$ui/$state (device rules)
         self.device = None            # an mdevice.Device: the board is that device (set_device)
         self.listeners = {}           # tag -> [fn(tag, value)]: signals the board's own code follows (subscribe)
+        self.state_at = None          # ticks_ms of the last board $state (not a device's)
+        self.state_owed = False       # a command came within STATE_ANSWER_MS of it: the timer answers later
         self.wlan = None
         self.wifi_at = 0
         self.wifi_tuned = False       # _wifi_tune ran on this Wi-Fi connection
         self.busy_us = 0              # time spent in _tick since busy_since (reported by the "info" request)
         self.busy_since = time.ticks_ms()
-        self.clock_ok = False
-        self.clock_try = 0
         self.addr = None
         self.pending = None           # (socket, started) while a non-blocking connect is in progress
         self.rest_until = None        # ticks_ms until which the link leaves the CPU to the REPL
@@ -285,6 +290,8 @@ class ReplLink:
             self._poll()
             if self.device is not None and self.device.pending:
                 self.device.flush()
+            elif self.state_owed and time.ticks_diff(now, self.state_at) >= STATE_ANSWER_MS:
+                self._publish_state()
             if self.eph is None and self.ready and self.owner is None and self.base is not None and not self.tx:
                 self.eph = self._new_eph()  # ~0.5 s on an ESP32-S3: done while nobody waits for it; False: no X25519
             self.mem_fails = 0
@@ -400,7 +407,32 @@ class ReplLink:
             self.ping_at = now
             self.ping_queued = True
             self._send(bytes([IOMsg.PING]), False, ping=True)
+        if self.ready and self.boho is not None and time.ticks_diff(now, self.time_at) > TIME_MS:
+            self.time_at = now
+            self._ask_time()
         self._flush()
+
+    def _set_clock(self, ms):
+        """The board's own clock (time.time(), the link log, an anonymous board's REPL) from the server's time, at
+        every connection: an ESP has no clock that runs without power. Until 2026-12-18 it came from a public NTP
+        server, and the board did not connect while that one did not answer."""
+        try:
+            t = time.gmtime((ms - _EPOCH_OFFSET_MS) // 1000)
+            machine.RTC().datetime((t[0], t[1], t[2], t[6], t[3], t[4], t[5], 0))
+            if self.boho is not None:
+                self.boho.clock_set()
+        except Exception as e:  # noqa: BLE001 - a login follows the server's clock anyway
+            self._error("clock %s" % e)
+
+    def _ask_time(self):
+        """Asks for anything encrypted: only such packets carry the server's time, and a board that only sends gets
+        none (a PONG is plain). Without it the board's clock drifts away during one long connection."""
+        tag = encode_tag(self.cid + "@time")  # nobody sends to it
+        if self.plain:  # encrypted answers for a moment: ENC_MODE AUTO, then NO again
+            self._send(self.boho.encrypt_session(b"\xc7\x02"), False)
+        self._send(bytes([IOMsg.SUBSCRIBE_REQ, 0, 0, 0, len(tag)]) + tag)
+        if self.plain:
+            self._send(self.boho.encrypt_session(b"\xc7\x00"), False)
 
     # ---- connection
 
@@ -432,17 +464,6 @@ class ReplLink:
             if not self.wifi_tuned:  # ESP-IDF puts the send power back to the most when it joins: set it again
                 self.wifi_tuned = True
                 self._wifi_tune(True)
-        if not self.clock_ok:
-            if time.ticks_diff(now, self.clock_try) < 0:
-                return
-            try:
-                import ntptime
-                ntptime.settime()  # Boho clocks must be within the server's skew (60 s)
-                self.clock_ok = True
-            except Exception as e:  # noqa: BLE001
-                self._error("ntp %s" % e)
-                self.clock_try = time.ticks_add(now, 5000)
-                return
         if self.pending is None:
             if time.ticks_diff(now, self.next_try) >= 0:
                 self._connect_start(now)
@@ -527,7 +548,6 @@ class ReplLink:
         self.pending = (s, now)
 
     def _connect_check(self, now):
-        import select
         s, started = self.pending
         p = select.poll()
         p.register(s, select.POLLOUT)
@@ -584,13 +604,27 @@ class ReplLink:
             self._announce()
 
     def subscribe(self, tag, fn):
-        """Calls ``fn(tag, value)`` for signals on ``tag`` (value: str for TEXT, bytes for BINARY, "" for EMPTY),
+        """Calls ``fn(tag, value)`` for signals on ``tag`` (value: str for TEXT, the JSON text for OBJECT and MJSON,
+        bytes for BINARY, "" for EMPTY),
         e.g. ``"abc-123@$state"``. Subscribed now if online and again after every reconnect. Runs in the link's
         timer: keep it short. A retained tag ($state, $name) arrives once right after subscribing."""
         first = tag not in self.listeners
         self.listeners.setdefault(tag, []).append(fn)
         if first and self.ready:
             self._subscribe(tag)
+
+    def unsubscribe(self, tag, fn=None):
+        """Stops calling ``fn`` (every function when None) for ``tag``; the last one gone unsubscribes the tag."""
+        fns = self.listeners.get(tag)
+        if fns is None:
+            return
+        if fn is not None and fn in fns:
+            fns.remove(fn)
+        if fn is None or not fns:
+            del self.listeners[tag]
+            if self.ready:
+                encoded = encode_tag(tag)
+                self._send(bytes([IOMsg.UNSUBSCRIBE, len(encoded)]) + encoded)
 
     def signal(self, tag, text=""):
         """Sends a TEXT signal, e.g. ``signal("abc-123@", "r1=1")``; False when not online."""
@@ -610,9 +644,23 @@ class ReplLink:
         self._publish("@event", text)
         return True
 
+    def _listeners(self, s):
+        if s.tag not in self.listeners:
+            return
+        # TEXT; OBJECT and MJSON (a JSON value, an array of values: bayo.tv's $state) as their JSON text
+        value = s.data.decode() if s.type in (1, 3, 4) else s.data if s.type == 2 else ""
+        for fn in self.listeners[s.tag]:
+            try:
+                fn(s.tag, value)
+            except Exception as e:  # noqa: BLE001 - the board's code must not stop the link
+                self._error("listener %s: %s" % (s.tag, e))
+                print("iosignal: listener %s: %s: %s" % (s.tag, type(e).__name__, e))  # else it fails unseen
+
     def _publish_state(self):
+        self.state_owed = False
         if not (self.announce and self.ready) or self.device is not None:
             return
+        self.state_at = time.ticks_ms()
         import gc
         v = sys.implementation.version
         self._publish("@$state", "repl=%s;mem=%d;ver=%d.%d.%d" % (
@@ -648,6 +696,8 @@ class ReplLink:
                 self._log("drop %s, %s" % (why, up))
                 self.down_at = time.ticks_ms()
         self.sock = None
+        if self.ready and time.ticks_diff(time.ticks_ms(), self.online_at) >= STEADY_MS:
+            self.backoff = 1000
         self.ready = False
         self.cid = ""
         self._end_session()
@@ -719,9 +769,12 @@ class ReplLink:
             p = self.boho.decrypt_session(p) if self.boho else None
             if not p:
                 return
+            self.time_at = time.ticks_ms()  # its header had the server's time (Boho follows it)
         t = p[0]
         if t == IOMsg.SERVER_TIME_NONCE:
-            if self.boho is None:
+            if self.boho is None:  # anonymous: the hello is the only server time it gets (nobody vouches for it, as NTP)
+                if len(p) == SERVER_TIME_NONCE_SIZE:
+                    self._set_clock(Boho.server_time(p[1:7]))
                 self._send(bytes([IOMsg.CID_REQ]), False)
             else:
                 req = self.boho.auth_req(p)
@@ -732,18 +785,20 @@ class ReplLink:
                 if self.plain:  # ENC_MODE (0xC7) NO, encrypted so the server takes it; older servers ignore it
                     self._send(self.boho.encrypt_session(b"\xc7\x00"), False)
                 self._send(bytes([IOMsg.CID_REQ]), False)
+                self._set_clock(self.boho.now_ms())
             else:
                 self._drop("login refused")
         elif t == IOMsg.AUTH_FAIL:
             self._drop("login refused")
         elif t == IOMsg.CID_RES:
             self.cid = p[1:].decode()
-            self.ready = True
-            self.backoff = 1000
-            self.online_at = time.ticks_ms()
+            self.ready = True  # the pause between tries starts over only after STEADY_MS online (_drop)
+            self.online_at = self.time_at = time.ticks_ms()
             if not self.logged_start:
                 self.logged_start = True
-                self._log("online %s (start)" % self.cid)
+                # why it started (machine.reset_cause()) and when: tells a crash from a board that waited long
+                cause = machine.reset_cause() if hasattr(machine, "reset_cause") else "-"
+                self._log("online %s (start, reset cause %s, up %ds)" % (self.cid, cause, time.ticks_ms() // 1000))
             elif self.down_at is not None:
                 self._log("online again after %ds" % (time.ticks_diff(self.online_at, self.down_at) // 1000))
             self.down_at = None
@@ -756,14 +811,17 @@ class ReplLink:
                 self._publish("#notify", self.cid)
             elif s is not None and s.tag == "@" and self.device is not None and s.type == 1:  # TEXT command
                 self.device.command(s.data.decode())
+            elif s is not None and s.tag == "@" and self.announce:
+                # A board that is not a device (micropython.1) has no commands, but the rules answer every command
+                # with $state ('?' is the apps' check: without an answer the card shows 응답 없음). At most one
+                # per STATE_ANSWER_MS: a burst gets one late answer.
+                if self.state_at is None or time.ticks_diff(time.ticks_ms(), self.state_at) >= STATE_ANSWER_MS:
+                    self._publish_state()
+                else:
+                    self.state_owed = True
+                self._listeners(s)  # the board's own code may follow its commands too
             elif s is not None and s.tag in self.listeners:
-                value = s.data.decode() if s.type == 1 else s.data if s.type == 2 else ""
-                for fn in self.listeners[s.tag]:
-                    try:
-                        fn(s.tag, value)
-                    except Exception as e:  # noqa: BLE001 - the board's code must not stop the link
-                        self._error("listener %s: %s" % (s.tag, e))
-                        print("iosignal: listener %s: %s: %s" % (s.tag, type(e).__name__, e))  # else it fails unseen
+                self._listeners(s)
         elif t == IOMsg.PING:
             self._send(PONG_PACKET, False)
         elif t == IOMsg.PONG:
@@ -854,7 +912,8 @@ class ReplLink:
         except (ValueError, KeyError, TypeError):
             self.stats["refused"] += 1
             return
-        now = _now_s()
+        # The server's time after a login: a board's own clock drifts past OPEN_MAX_AGE_S in hours.
+        now = self.boho.now_ms() // 1000 if self.boho is not None else _now_s()
         for old in [c for c, t in self.seen_opens.items() if now - t > OPEN_MAX_AGE_S]:
             del self.seen_opens[old]
         if len(cnonce) != 16 or abs(now - ts) > OPEN_MAX_AGE_S or cnonce in self.seen_opens:
@@ -894,6 +953,8 @@ class ReplLink:
                 "bulk": [BULK_FREE, self._bulk_data_rate()]}
         if FRAME_IN:
             info["frame"] = FRAME_IN
+        if self.key == OPEN_KEY:
+            info["open"] = True  # no REPL key: anyone can open this (the IDE shows it)
         body = {"v": 2 if b_pub else 1, "cnonce": to_hex(cnonce), "bnonce": to_hex(bnonce), "info": info}
         if b_pub:
             body["b"] = to_hex(b_pub)
@@ -1053,7 +1114,6 @@ class ReplLink:
 
 
 def _now_s():
-    from .boho import _now_ms
     return _now_ms() // 1000
 
 

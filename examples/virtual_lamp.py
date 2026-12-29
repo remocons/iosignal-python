@@ -3,7 +3,7 @@
     python examples/virtual_lamp.py ws://127.0.0.1:19488 --name "파이썬 전등:거실"
     python examples/virtual_lamp.py wss://example.server --auth dev1.key
 
-It appears in remocon.kr and IOSignal Desktop on the same home network (same public IP) with the dimmer.1
+It appears in remocon.kr and app.iosignal.net on the same home network (same public IP) with the dimmer.1
 screen and a bulb picture. Commands: on, off, toggle, level=0~100.
 """
 

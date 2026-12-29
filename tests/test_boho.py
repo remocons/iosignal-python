@@ -85,6 +85,61 @@ class SessionReplayTest(unittest.TestCase):
         s.copy_key(boho.derive_key(SESSION["key"]))
         return s
 
+    def login(self, own, server):
+        """A client and a server that met; own and server are one-item lists with their clocks (ms)."""
+        c = Boho(clock=lambda: own[0], follow=True)
+        s = Boho(clock=lambda: server[0])
+        c.set_id8("dev")
+        for b in (c, s):
+            b.set_key("key")
+        self.again(c, s)
+        return c, s
+
+    def again(self, c, s):
+        self.assertTrue(c.verify_auth_res(s.verify_auth_req(c.auth_req(s.server_time_nonce()))))
+
+    def test_client_follows_the_server_clock(self):
+        for off in (-3600_000, 90_000, 5_000_000_000 - 1_800_000_000_000):  # slow, fast, a clock never set
+            server = [1_800_000_000_000]
+            own = [server[0] + off]
+            c, s = self.login(own, server)
+            self.assertEqual(server[0], clock_of(c.encrypt_session(b"x").hex()))
+            # it drifts during the session: the next packet from the server puts it right
+            own[0] += 10_000
+            server[0] += 80_000
+            self.assertEqual(b"pong", c.decrypt_session(s.encrypt_session(b"pong")))
+            self.assertEqual(server[0], c.now_ms())
+            # a new login on the same Boho, its clock ahead by then
+            own[0] += 500_000
+            e2e = c.encrypt_e2e(b"1", "k")
+            self.again(c, s)
+            self.assertEqual(server[0], clock_of(c.encrypt_session(b"y").hex()))
+            later = c.encrypt_e2e(b"1", "k")
+            self.assertNotEqual(e2e[13:21], later[13:21], "a new sender ID: the clock may repeat")
+
+    def test_only_an_authenticated_newer_server_time_is_followed(self):
+        server = [1_800_000_000_000]
+        own = [server[0]]
+        c, s = self.login(own, server)
+        old = s.encrypt_session(b"old")
+        server[0] += 1000
+        new = s.encrypt_session(b"new")
+        own[0] += 1000
+        self.assertEqual(b"new", c.decrypt_session(new))
+        c.decrypt_session(old)
+        self.assertEqual(server[0], c.now_ms())
+        server[0] += 70_000
+        forged = bytearray(s.encrypt_session(b"later"))
+        forged[-1] ^= 1
+        self.assertIsNone(c.decrypt_session(bytes(forged)))
+        self.assertEqual(own[0], c.now_ms())
+        # a challenge whose sender cannot prove the key changes nothing
+        other = Boho(clock=lambda: server[0] + 999_000)
+        other.set_key("wrong")
+        c.auth_req(other.server_time_nonce())
+        self.assertFalse(c.verify_auth_res(bytes([boho.AUTH_RES]) + bytes(16)))
+        self.assertEqual(own[0], c.now_ms())
+
     def test_client_matches_js(self):
         c = self.client()
         self.assertEqual(SESSION["authReq"], c.auth_req(h(SESSION["challenge"])).hex())
