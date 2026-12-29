@@ -77,7 +77,7 @@ class ConformanceTest(unittest.TestCase):
     def test_channel_keys_and_all(self):
         for c in self.cases["channelKey"]["cases"]:
             self.assertEqual(c["channel"], devices.is_channel_key(c["key"]), c["key"])
-        for c in self.cases["allCommand"]["cases"] + self.cases["powerCommand"]["cases"]:
+        for c in self.cases["allCommand"]["cases"] + self.cases["powerCommand"]["cases"] + self.cases["otherCommand"]["cases"]:
             state = parse_state(c["state"])
             state.pop("_", None)
             self.assertEqual((c["fields"], c["changed"]), devices.apply_command(state, c["command"]),
@@ -94,7 +94,7 @@ class RulesTest(unittest.TestCase):
         self.assertEqual((s, False), apply_command(s, "bad key=1"))
         self.assertEqual((s, False), apply_command(s, "level=1;on=1"))
         self.assertEqual(({**s, "level": "30"}, True), apply_command(s, "level=30"))
-        self.assertEqual(({**s, "last": "PLAY"}, True), apply_command(s, "PLAY"))
+        self.assertEqual((s, False), apply_command(s, "PLAY"))
         self.assertEqual((s, False), apply_command({**s, "_": "on=0;r1=0;r2=1;level=70"}, "level=70"))  # raw text dropped
         self.assertFalse(apply_command({"s1": "1"}, "s1=1")[1])
         # all= needs channel keys with 0/1 values: none here
@@ -182,8 +182,8 @@ class DeviceTest(unittest.IsolatedAsyncioTestCase):
         devices.command(app, info, "level=80")
         devices.command(app, info, "unknown")
         await until(lambda: len(states) >= 4)
-        self.assertEqual("on=1;level=80;last=unknown", states[-1])
-        self.assertEqual({"on": "1", "level": "80", "last": "unknown"}, lamp.state)
+        self.assertEqual("on=1;level=80", states[-1])  # an unknown command changes nothing, still answered
+        self.assertEqual({"on": "1", "level": "80"}, lamp.state)
         self.assertEqual(["on", "level=80", "unknown"], lamp.commands)
 
         # The program's own listener on a found device survives another search.
@@ -192,7 +192,7 @@ class DeviceTest(unittest.IsolatedAsyncioTestCase):
         n = len(states)
         devices.command(app, info, "off")
         await until(lambda: len(states) > n)
-        self.assertEqual("on=0;level=80;last=unknown", states[-1])
+        self.assertEqual("on=0;level=80", states[-1])
         self.assertNotIn("#notify", app.subscriptions)  # what only the search used is gone
 
     async def test_events(self):
@@ -268,6 +268,41 @@ class DeviceTest(unittest.IsolatedAsyncioTestCase):
         await until(lambda: blind.state.get("position") == "100")
         await until(lambda: [s.text for s in server.signals() if s.tag == "@$state"][-1] == "position=100")
         self.assertEqual(["open"], blind.commands)
+
+    async def test_one_state_per_command(self):
+        server = BusServer()
+        io = await self.client(server)
+
+        def handle(cmd, device):
+            if cmd == "flip":
+                device.set(on="0" if device.state["on"] == "1" else "1")
+                return True
+            if cmd == "bad":
+                device.set(on="0")
+                raise ValueError("script")
+            if cmd == "slow":
+                return slow(device)
+            return False
+
+        async def slow(device):
+            device.set(on="wait")
+            await asyncio.sleep(0)
+            device.state["on"] = "1"
+            return True
+
+        io.on_event("error", lambda _e: None)
+        Device(io, "전등", type="light.1", state={"on": "0"}, on_command=handle)
+        io.open()
+        await io.ready()
+        conn = next(iter(server.conns))
+        want = ["on=0"]  # sent when it connected
+        for cmd, answers in (("flip", ["on=1"]), ("?", ["on=1"]), ("bad", ["on=0"]), ("slow", ["on=wait", "on=1"])):
+            conn.push(signal_packet("@", *encode_payload(cmd)))
+            want += answers
+            states = lambda: [s.text for s in server.signals() if s.tag == "@$state"]  # noqa: E731
+            await until(lambda: len(states()) >= len(want))
+            await asyncio.sleep(0.05)  # a second copy would come now
+            self.assertEqual(want, states(), cmd)
 
     async def test_group_member(self):
         server = BusServer()

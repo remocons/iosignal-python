@@ -184,7 +184,7 @@ def apply_command(state: Mapping[str, str], command: str) -> tuple[dict[str, str
 
     on/off/toggle set ``on``, or without that key the only channel key (``r1`` of a relay1.1; with two or more
     nothing changes); ``all=0|1`` sets every channel key (:func:`is_channel_key`, 0/1 value);
-    ``key=value`` sets one key; anything else is kept as ``last``.
+    ``key=value`` sets one key; any other command changes nothing (before 2026-12-13 it was kept as ``last``).
     """
     before = {k: v for k, v in state.items() if k != RAW_STATE}
     nxt = dict(before)
@@ -209,7 +209,7 @@ def apply_command(state: Mapping[str, str], command: str) -> tuple[dict[str, str
         else:
             nxt[key] = value
     else:
-        nxt["last"] = cmd[:32]
+        return dict(state), False
     return nxt, nxt != before
 
 
@@ -309,6 +309,7 @@ class Device:
         self.on_ready = on_ready
         self.announce_broker = announce_broker
         self.commands: list[str] = []  # recent commands, newest last
+        self._published = (0, "")  # how many $state publish() sent, and the last one
 
         io.listen("#search", lambda _s: io.signal("#notify", self.id))
         io.on("@", self._command)
@@ -343,7 +344,11 @@ class Device:
             self._run(self.on_ready(self))
 
     def publish(self) -> bool:
-        return self.io.state == State.READY and self.io.signal(self._tag("state"), format_state(self.state))
+        text = format_state(self.state)
+        sent = self.io.state == State.READY and self.io.signal(self._tag("state"), text)
+        if sent:
+            self._published = (self._published[0] + 1, text)
+        return sent
 
     def event(self, name: str, value: Any = "") -> bool:
         """A momentary event on ``<cid>@event`` (``press=b1;n=17``). The number goes up by one with every event
@@ -374,28 +379,32 @@ class Device:
         text = args[0] if len(args) == 1 and isinstance(args[0], str) else json.dumps(args, ensure_ascii=False)
         self.commands = (self.commands + [text])[-8:]
         handled = False
+        count = self._published[0]
         if self.on_command is not None:
             try:
                 handled = self.on_command(text, self)
             except Exception as e:  # noqa: BLE001
                 self.io._emit("error", e)
             if inspect.isawaitable(handled):
-                self._run(self._finish_async(handled, text))
+                self._run(self._finish_async(handled, text, count))
                 return
-        self._finish(handled is True, text)
+        self._finish(handled is True, text, count)
 
-    async def _finish_async(self, pending: Any, text: str) -> None:
+    async def _finish_async(self, pending: Any, text: str, count: int) -> None:
         handled = False
         try:
             handled = await pending
         except Exception as e:  # noqa: BLE001
             self.io._emit("error", e)
-        self._finish(handled is True, text)
+        self._finish(handled is True, text, count)
 
-    def _finish(self, handled: bool, text: str) -> None:
+    def _finish(self, handled: bool, text: str, count: int) -> None:
         if not handled:
             self.state, _ = apply_command(self.state, text)
-        self.publish()  # answer even when nothing changed, so a control drops its pending value
+        # Answer even when nothing changed, so a control drops its pending value; not again when on_command has
+        # already sent this very state (set()).
+        if self._published[0] == count or self._published[1] != format_state(self.state):
+            self.publish()
 
     def _run(self, result: Any) -> None:
         if inspect.isawaitable(result):

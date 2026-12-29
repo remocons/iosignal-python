@@ -3,7 +3,7 @@
 Every ``<cid>@repl`` payload is a Boho ENC_PACK (authenticated, 8-byte tag) of ``[type][seq u32 LE][data]``,
 so the broker relays only sealed bytes. Keys:
 
-- the REPL key (32 bytes) is shared by the board and its controller, set over USB, never sent through a server;
+- the REPL key is shared by the board and its controller, set over USB, never sent through a server;
 - ``open`` and ``opened`` are sealed with the REPL key; everything after with the session key
   ``sha256("iosignal-repl/1" | key | cnonce | bnonce)`` (controller nonce, board nonce), so frames recorded
   in one session do not open in another;
@@ -37,8 +37,13 @@ FS, FS_RES, DATA = 7, 8, 9
 LABEL = b"iosignal-repl/1"
 LABEL2 = b"iosignal-repl/2"
 OPEN_MAX_AGE_S = 120
+# An open REPL (2026-12-13): a board with no REPL key (and no "repl": false) seals its frames with this public
+# key, sha256("iosignal-repl/open"), so anyone who finds the board can open a session
+# and run code on it. It keeps the protocol the same; stage 2 still hides a session from those who only watch.
+# The web IDE uses it when the key field is empty and warns that anyone can reach such a board.
+OPEN_KEY = bytes.fromhex("488b5a4c0df60c1da457fc88cbfd818ef8fc2b765a91f258c4323fc03224d31a")
 
-__all__ = ["OPEN", "OPENED", "IN", "OUT", "CLOSE", "CLOSED", "FS", "FS_RES", "DATA", "Sealer", "session_key", "session_key2", "to_hex",
+__all__ = ["OPEN_KEY", "OPEN", "OPENED", "IN", "OUT", "CLOSE", "CLOSED", "FS", "FS_RES", "DATA", "Sealer", "session_key", "session_key2", "to_hex",
            "from_hex"]
 
 

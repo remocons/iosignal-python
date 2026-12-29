@@ -1,8 +1,8 @@
 """Small asyncio IOSignal client over CongSocket (``cong://host:port``) for MicroPython boards.
 
 Runs on MicroPython 1.28+ (ESP32) and on CPython 3.10+ (for testing on a computer). Plain TCP, so a
-logged-in session encrypts with Boho ENC (Ascon) (no TLS needed; the board's clock must be within the
-server's skew, 60 s by default, so set it with ntptime first).
+logged-in session encrypts with Boho ENC (Ascon) (no TLS needed; the login
+follows the server's clock, so the board's own may be off).
 
     io = Client("cong://io.iosignal.net:55488", auth=("dev1", "key"))
     io.on("room#t", lambda s: print(s.text))
@@ -49,6 +49,7 @@ PONG_TIMEOUT_MS = 15000
 ACTIVE_PING_MS = 20000
 PONG_BUSY_TIMEOUT_MS = 60000
 SEND_STALL_MS = 10000
+TIME_MS = 120000  # no server time (an encrypted packet) for this long: ask for one
 HELLO_TIMEOUT_MS = 15000
 CALL_TIMEOUT_MS = 5000
 
@@ -90,6 +91,7 @@ class Client:
         self._last_rx = _ticks_ms()
         self._ping_at = 0
         self._pong_at = self._last_rx  # last PONG, or the connect
+        self._time_at = 0
         self._sent_since_ack = False  # something besides PING/PONG went out since then
         self._writing_since = 0  # ticks_ms when the current write began; 0 while none is under way
         # Periods in milliseconds; tests shorten them.
@@ -299,6 +301,13 @@ class Client:
                     self._sent_since_ack and _ticks_diff(now, self._pong_at) > self.active_ping_ms)):
                 self._ping_at = now or 1
                 self._queue(bytes([IOMsg.PING]), False)
+            if (self._boho is not None and self.state == State.READY
+                    and _ticks_diff(now, self._time_at) > TIME_MS):
+                # Only encrypted packets carry the server's time and a client that only sends gets none (a PONG is
+                # plain): ask for an answer, else a board's clock drifts away during one long connection.
+                self._time_at = now
+                tag = encode_tag(self.cid + "@time")  # nobody sends to it
+                self._queue(bytes([IOMsg.SUBSCRIBE_REQ, 0, 0, 0, len(tag)]) + tag, True)
             if dead:
                 self._error(dead)
                 # CPython's close() first sends what is buffered, which a stalled link never does: abort.
@@ -318,6 +327,7 @@ class Client:
             packet = self._boho.decrypt_session(packet) if self._boho else None
             if not packet:
                 return
+            self._time_at = _ticks_ms()  # its header had the server's time (Boho follows it)
         t = packet[0]
         if t == IOMsg.SERVER_TIME_NONCE:
             self._set_state(State.SERVER_READY)
@@ -342,6 +352,7 @@ class Client:
             self._set_state(State.AUTH_FAIL)
         elif t == IOMsg.CID_RES:
             self.cid = packet[1:].decode()
+            self._time_at = _ticks_ms()
             self._set_state(State.READY)
             for batch in subscription_batches(self.channels):
                 encoded = encode_tag(batch)

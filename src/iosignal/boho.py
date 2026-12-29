@@ -117,8 +117,8 @@ _EPOCH_OFFSET_MS = 946684800000 if time.gmtime(0)[0] == 2000 else 0
 
 
 def _now_ms() -> int:
-    """Unix epoch milliseconds. (MicroPython boards need the clock set, e.g. by ntptime: the server
-    refuses encrypted packets whose clock is more than 60 s off.)"""
+    """Unix epoch milliseconds by this computer's or board's own clock. The server refuses encrypted packets whose
+    clock is more than 60 s off; a client follows the server's clock instead of relying on this one (Boho.now_ms)."""
     if hasattr(time, "time_ns"):
         return time.time_ns() // 1000000 + _EPOCH_OFFSET_MS
     return int(time.time() * 1000) + _EPOCH_OFFSET_MS
@@ -135,12 +135,21 @@ def _valid_challenge(c) -> bool:
 class Boho:
     """One Boho session. Senders and the socket reader may share it, so state changes hold a lock.
 
-    ``rand(n)`` and ``clock()`` (epoch milliseconds) can be replaced in tests.
+    A client keeps how far its clock is from the server's: from the login challenge, then from every newer packet
+    of the session, both only once authenticated (as the Arduino library's BohoClock). A board's clock drifts: an
+    ESP8266 set at boot was 60 s off after hours, and every login after that was cut at once (2026-12-18).
+
+    ``rand(n)`` and ``clock()`` (epoch milliseconds) can be replaced in tests; a replaced clock is used as it is
+    unless ``follow`` is True.
     """
 
-    def __init__(self, rand=os.urandom, clock=_now_ms):
+    def __init__(self, rand=os.urandom, clock=_now_ms, follow=None):
         self._rand = rand
         self._clock = clock
+        self._follow = clock is _now_ms if follow is None else follow
+        self._skew = 0               # ms to add to the clock: server time - own clock
+        self._login_skew = None      # from the challenge, used once AUTH_RES proves the server
+        self._server_ms = 0          # the newest server time followed in this session
         self._lock = _RLock()
         self._sender = None
         self.clear_auth()
@@ -204,6 +213,7 @@ class Boho:
             out = self._session(challenge, self._id8, nonce)
             self._session_key = out[:16]
             self._server_proof = out[32:48]
+            self._login_skew = self.server_time(challenge[1:7]) - self._clock() if self._follow else None
             self._role = "client"
             self.is_authorized = False
             return bytes([AUTH_REQ]) + self._id8 + nonce + out[16:32]
@@ -216,6 +226,13 @@ class Boho:
                 return False
             self._server_proof = None
             self.is_authorized = True
+            if self._login_skew is not None:
+                self._skew = self._login_skew
+                self._server_ms = 0
+                # The time may go back here. A new session has a new key; packs under a fixed key get a new sender
+                # ID, so no nonce comes twice.
+                self._last_ms = -1
+                self._sender = None
             return True
 
     # ---- login: server
@@ -254,9 +271,22 @@ class Boho:
         """A dropped connection needs a new login; the ID and key stay for it."""
         self.is_authorized = False
 
+    def now_ms(self) -> int:
+        """Epoch milliseconds by the server's clock as last seen (the own clock before a login)."""
+        return self._clock() + self._skew
+
+    def clock_set(self) -> None:
+        """The own clock was just set to ``now_ms()``: no longer corrected, until the next packet from the server."""
+        self._skew = 0
+
+    @staticmethod
+    def server_time(b: bytes) -> int:
+        """u32LE seconds | u16LE ms → epoch milliseconds."""
+        return int.from_bytes(b[:4], "little") * 1000 + int.from_bytes(b[4:6], "little")
+
     def _next_clock(self):
         """The next outgoing (seconds, ms, counter): strictly increasing, from the clock."""
-        ms = self._clock()
+        ms = self.now_ms()
         if ms > self._last_ms:
             counter = (self._last_counter + 1) & 0xFFFF
         else:
@@ -304,8 +334,14 @@ class Boho:
                 return None
             other = _DIR["server"] if self._role == "client" else _DIR["client"]
             header = p[:13]
-            return ascon.decrypt(self._session_key, _session_nonce(header, other), p[ENC_META:ENC_META + length],
-                                 header, p[13:21])
+            plain = ascon.decrypt(self._session_key, _session_nonce(header, other), p[ENC_META:ENC_META + length],
+                                  header, p[13:21])
+            if plain is not None and self._follow and self._role == "client":
+                at = self.server_time(header[5:11])
+                if at > self._server_ms:  # an older packet (replayed) must not turn the clock back
+                    self._server_ms = at
+                    self._skew = at - self._clock()
+            return plain
 
     def _seal(self, key: bytes, data) -> bytes:
         plain = _bytes(data)

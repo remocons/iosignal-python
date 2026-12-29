@@ -7,10 +7,18 @@ Returns at once (the REPL stays free; nothing blocks the boot); Wi-Fi, clock and
 link's timer callback, and come back by themselves when lost. Files on the board:
 
     /iosignal.json  {"server": "cong://io.iosignal.net:55488", "id": "mydev01", "name": "작업대 ESP32:실험실",
-                     "repl": true, "device": {"type": "relay4.1", "pins": [16, 17, 18, 19], "invert": true}}
+                     "device": {"type": "relay4.1", "pins": [16, 17, 18, 19], "invert": true}}
     /device.json    {"key": "<device key>"}          login key of "id" (tools/mpy_board_setup.py, never printed)
     /wifi.json      {"ssid": "...", "password": "..."}  (tools/mpy_wifi_setup.py)
-    /repl.json      {"key": "<hex, 32+ digits>"}      REPL key bytes (tools/mpy_repl_key.py, web setup); no key: no remote REPL
+    /repl.json      {"key": "<hex, 32+ digits>"}      REPL key bytes (tools/mpy_repl_key.py, web setup)
+
+Remote REPL (the user's rule, 2026-12-13), from two things only:
+    "repl": false in /iosignal.json   off (device only), whatever /repl.json holds
+    a key in /repl.json               locked: only that key opens it (a key that is not hex of 16+ bytes: off)
+    no key                            open: the public key replproto.OPEN_KEY, so ANYONE who finds the board can
+                                      open a session, read and change its files and run code (the web IDE opens it
+                                      with the key field empty and warns; iosignal-repl --open)
+"repl": true, written by setup pages before 2026-12-13, reads as not there. Before 2026-12-13 no key meant off.
 
 "device" (optional) makes the board a device driving pins (pin_device): light.1 (1 pin), dimmer.1 (1 PWM pin),
 relay4.1 (4 pins), switch2.1/3.1/4.1/8.1 (2/3/4/8 pins); "invert" for outputs that are on at LOW (relay
@@ -19,7 +27,7 @@ modules). A main.py that calls board.device() itself replaces it.
 Wi-Fi power save is always off.
 "timer" (optional): the hardware timer number the link runs on; default the highest the chip has (ESP32,
 S3: 3; C3, C6: 1), so user code can take Timer(0). Never give user code the same number.
-"wifi_mode" (optional): "b" for 802.11b only (slower, but holds on a much weaker signal: a far room), "bg", "bgn".
+"wifi_mode" (optional): "b" for 802.11b only, "bg", "bgn".
 "bulk_rate" (optional): bytes/s of what the board sends in bulk, file reads and REPL output (default 12288 after
 8 KB at once; 0: no pacing), and "msg_rate" (optional): such frames a second (default 8). The defaults keep long
 transfers and output under a server's limits for one connection (the service: 10 messages and 16 KB a second for
@@ -49,6 +57,23 @@ def _load(path):
         return None
 
 
+def _ap_off():
+    """Turns off the board's own access point unless ``"ap": true``. MicroPython's ESP8266 port leaves one on
+    from its first boot ("MicroPython-<mac>", password "micropythoN" from its source), 2026-12-15. ESP8266 keeps the
+    setting in flash, so it is written only when the AP is on."""
+    try:
+        import network
+    except ImportError:  # CPython
+        return
+    try:
+        ap = network.WLAN(network.AP_IF)
+        if ap.active():
+            ap.active(False)
+            print("iosignal: access point turned off (\"ap\": true in /iosignal.json keeps it)")
+    except Exception as e:  # noqa: BLE001 - must not stop the board
+        print("iosignal: ap:", e)
+
+
 def start(config="/iosignal.json"):
     """Starts the link from the config files; returns it, or None (with the reason printed) when it cannot."""
     global link, _name
@@ -65,6 +90,8 @@ def start(config="/iosignal.json"):
             machine.freq(cfg.get("cpu_mhz", 160) * 1000000)
         except Exception as e:  # noqa: BLE001 - a bad value must not stop the board
             print("iosignal: cpu_mhz:", e)
+    if not cfg.get("ap"):
+        _ap_off()
     wifi = _load("/wifi.json")
     device = _load("/device.json") or {}
     repl = _load("/repl.json") or {}
@@ -73,7 +100,8 @@ def start(config="/iosignal.json"):
         print("iosignal: %s has an id but /device.json has no key, not started" % config)
         return None
     key = None
-    if cfg.get("repl", True) and repl.get("key"):
+    mode = cfg.get("repl", True)
+    if mode and repl.get("key"):
         try:
             key = bytes.fromhex(repl["key"])  # the key bytes as hex: any length from 16 bytes (32 digits)
         except (ValueError, TypeError):
@@ -81,8 +109,12 @@ def start(config="/iosignal.json"):
         if len(key) < 16:  # a bad key must not stop the board: the device part still runs
             print("iosignal: /repl.json key is not hex of 16 bytes or more: the remote REPL stays off")
             key = None
+    elif mode:  # no REPL key: open to anyone (the user's rule, 2026-12-13)
+        from .replproto import OPEN_KEY
+        key = OPEN_KEY
+        print("iosignal: open remote REPL (no REPL key): anyone who finds this board can run code on it")
     else:
-        print("iosignal: no REPL key (/repl.json) or repl off: the remote REPL stays off (device only)")
+        print("iosignal: repl off: the remote REPL stays off (device only)")
     from . import replpoll
     link = replpoll.start(cfg["server"], key, auth,
                           wifi=(wifi["ssid"], wifi["password"]) if wifi else None,
@@ -166,10 +198,17 @@ def pin_device(spec):
 
 
 def subscribe(tag, fn):
-    """``fn(tag, value)`` for every signal on ``tag`` (e.g. another device's ``"abc-123@$state"``)."""
+    """``fn(tag, value)`` for every signal on ``tag`` (e.g. another device's ``"abc-123@$state"``). value: str
+    (TEXT; the JSON text of an OBJECT or MJSON value), bytes (BINARY) or "" (EMPTY)."""
     if link is None:
         raise RuntimeError("iosignal.board is not started (main.py: iosignal.board.start())")
     link.subscribe(tag, fn)
+
+
+def unsubscribe(tag, fn=None):
+    """Stops ``fn`` (every function for ``tag`` when None); the tag is unsubscribed when none is left."""
+    if link is not None:
+        link.unsubscribe(tag, fn)
 
 
 def signal(tag, text=""):
@@ -191,7 +230,7 @@ def status():
     l = link
     phase = ("online" if l.ready else "logging in" if l.sock else "connecting" if l.pending
              else "waiting for Wi-Fi" if l.wlan is not None and not l.wlan.isconnected()
-             else "setting the clock" if not l.clock_ok else "retrying")
+             else "retrying")
     dev = l.device
     return "%s, cid %s, timer %s, session %s, stats %s, recent errors %s%s" % (
         phase, l.cid or "-", l.timer_id, l.owner or "none", l.stats, l.errors,

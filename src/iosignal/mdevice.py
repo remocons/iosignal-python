@@ -10,10 +10,10 @@
 
 The board keeps one CID, so it is one device. Its ``$ui`` is ``t=<type>;...;r=1``: apps read the type and
 ignore ``r``; ``r=1`` tells the web IDE and iosignal-repl that the board has the remote REPL. Without a
-type the board stays ``t=micropython.1`` (not an official type, so apps show the ``b=`` buttons).
+type the board stays ``t=micropython.1`` (apps show its ``b=`` buttons, not the board screen).
 
 Commands (``<cid>@``): ``on_command(cmd, device)`` may handle one and return True; otherwise the standard
-handling applies (on, off, toggle, ``all=0|1`` on channel keys, ``key=value``, anything else as ``last``,
+handling applies (on, off, toggle, ``all=0|1`` on channel keys, ``key=value``; anything else changes nothing,
 like simulate.js). ``on_change(device)`` runs when the state changed. The board answers every command with
 its ``$state``. Callbacks run in the link's timer callback: keep them short (set pins, no sleeps).
 
@@ -181,7 +181,7 @@ class State:
                     changed = self.put(k, value) or changed
                 return changed
             return self.put(key, value)
-        return self.put("last", cmd[:32])
+        return False
 
 
 class Device:
@@ -209,6 +209,7 @@ class Device:
         self.errors = []
         self.pending = False    # a $state is owed: it goes out when STATE_MIN_MS has passed (flush)
         self._sent_at = None
+        self._busy = False      # a command is being handled: its answer carries the changes, so no $state before it
 
     def ui(self):
         return format_ui(self.type, self.buttons, bool(self.panel), bool(self.view), self.repl, bool(self.events))
@@ -240,8 +241,9 @@ class Device:
 
     def publish_state(self):
         """Sends $state now, or, within STATE_MIN_MS of the last one, marks it owed: the link's timer sends the
-        latest state when the time has passed (flush). Every command is still answered."""
-        if self.link is None:
+        latest state when the time has passed (flush). Every command is still answered, once: what on_command
+        and on_change set goes out with the answer."""
+        if self.link is None or self._busy:
             return
         now = _ticks()
         if self._sent_at is not None and _diff(now, self._sent_at) < STATE_MIN_MS:
@@ -277,6 +279,7 @@ class Device:
         """A command from an app; always answered with $state."""
         self.commands += 1
         changed = False
+        self._busy = True
         try:
             handled = self.on_command(cmd, self) if self.on_command else False
             if handled is not True:
@@ -285,5 +288,6 @@ class Device:
                 self.on_change(self)
         except Exception as e:  # noqa: BLE001 - a script error must not stop the link
             self.errors = (self.errors + ["%s: %s" % (cmd[:16], e)])[-3:]
+        self._busy = False
         self.publish_state()
         return changed

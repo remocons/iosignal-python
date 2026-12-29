@@ -1,4 +1,5 @@
 # Expected bytes were generated with iosignal src/common/payload.js getSignalPack() (same as the Kotlin PacketsTest).
+# Encoding every payload type is checked against bytes the JS made in test_js_vectors.py (signals).
 import unittest
 
 from _path import iosignal  # noqa: F401
@@ -11,25 +12,6 @@ h = bytes.fromhex
 
 
 class PacketsTest(unittest.TestCase):
-    def test_empty(self):
-        self.assertEqual("d004726f6f6d00", signal_packet("room", PayloadType.EMPTY).hex())
-
-    def test_text(self):
-        self.assertEqual("d004726f6f6d01686900", signal_packet("room", PayloadType.TEXT, text_payload("hi")).hex())
-
-    def test_binary(self):
-        self.assertEqual("d004726f6f6d0200ff", signal_packet("room", PayloadType.BINARY, b"\x00\xff").hex())
-
-    def test_object(self):
-        self.assertEqual("d004726f6f6d037b2276616c7565223a34327d",
-                         signal_packet("room", *encode_payload({"value": 42})).hex())
-
-    def test_mjson(self):
-        self.assertEqual("d004726f6f6d045b312c2261225d", signal_packet("room", *encode_payload(1, "a")).hex())
-
-    def test_utf8_tag(self):
-        self.assertEqual("d00aebb0a923ec98a8eb8f8401eab09200", signal_packet("방#온도", *encode_payload("값")).hex())
-
     def test_decode_strips_text_nul(self):
         s = decode_signal(h("d00aebb0a923ec98a8eb8f8401eab09200"))
         self.assertEqual(("방#온도", PayloadType.TEXT, "값"), (s.tag, s.type, s.text))

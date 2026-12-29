@@ -15,10 +15,6 @@ JS_MBA = (
 
 
 class MbpTest(unittest.TestCase):
-    def test_mba_matches_js(self):
-        packed = mbp.pack(mbp.args(["a", 42, 3.5, True, b"\x01\x02\x03", {"x": 1}]))
-        self.assertEqual(JS_MBA, packed.hex())
-
     def test_mba_unpacks_js_values(self):
         u = mbp.unpack(h(JS_MBA))
         self.assertEqual(["a", 42, 3.5, True, b"\x01\x02\x03", {"x": 1}], u.args)

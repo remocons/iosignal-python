@@ -10,7 +10,7 @@ The same package runs on CPython 3.10+ (asyncio or blocking) and on MicroPython 
 - WebSocket (`ws://`, `wss://`) and TCP (`cong://`, the same link Arduino boards use)
 - [Device rules](https://docs.iosignal.net/docs/devices/types): make devices that appear in IOSignal apps, find and command them
 - MicroPython: a board becomes a device, and a sealed remote REPL with file transfer (`iosignal-repl`)
-- [Web IDE](https://python.iosignal.net/) (in Korean): set a board up over USB, then edit, run and transfer files in a browser from anywhere
+- [Web IDE](https://python.iosignal.net/ide.html): set a board up over USB, then edit, run and transfer files in a browser from anywhere
 
 > **0.2.0 uses Boho 3 (Ascon).** It logs in only to IOSignal servers 10.0.0 or newer; anonymous connections
 > work with any server. Device keys made for 9.x servers must be issued and registered again, and boards
@@ -111,7 +111,7 @@ Examples: [examples/virtual_lamp.py](examples/virtual_lamp.py), [examples/virtua
 
 ### Install on a board
 
-The easiest way is the [USB setup page](https://python.iosignal.net/setup.html) in desktop Chrome or Edge: it flashes MicroPython, then puts this package, Wi-Fi, the server and login, and a REPL key on the board. See the [guide](https://python.iosignal.net/guide.html) (in Korean).
+The easiest way is the [USB setup page](https://python.iosignal.net/setup.html) in desktop Chrome or Edge: it flashes MicroPython, then puts this package, Wi-Fi, the server and login, and a REPL key on the board. See the [guide](https://python.iosignal.net/guide.en.html).
 
 With network on the board (MicroPython 1.28+):
 
@@ -121,6 +121,12 @@ mip.install("github:remocons/iosignal-python")
 ```
 
 or from a computer: `mpremote mip install github:remocons/iosignal-python`. Both install precompiled `.mpy` files (since 0.3.1). If the board got an older version with `mip`, delete the files in `/lib/iosignal` first: MicroPython would keep running the old `.py` files. If a small ESP32-C3 board stops in the middle of the download, lower its Wi-Fi send power and try again: `network.WLAN(network.STA_IF).config(txpower=15)`. [tools/mpy_board_setup.py](tools/mpy_board_setup.py) installs precompiled `.mpy` files over USB with the board configuration, and [tools/mpy_wifi_setup.py](tools/mpy_wifi_setup.py) writes the Wi-Fi settings.
+
+> **Warning: a board without a REPL key is open to anyone (from 0.4.0).** Anyone who finds the board (a search on
+> the same network, or its CID) can open its remote REPL, read and change its files and run code on it, and read the
+> Wi-Fi password and device key stored on it. Up to 0.3.2 no key meant the remote REPL was off, so **a board without a
+> key opens when you update it**. Before updating, put a key on it or turn the remote REPL off
+> ([how](#who-can-open-a-board)).
 
 ### The board as a device
 
@@ -155,7 +161,7 @@ lamp.set(on="1")   # changes from your own code show in the apps at once
 A board with a REPL key can be used like `mpremote` from anywhere, through IOSignal. Sessions are sealed with the REPL key and one-time X25519 keys (forward secrecy), so the broker relays only sealed bytes.
 
 ```sh
-# REPL key (XXXXXXXXXXXXXXXXXXXXXXXXX, an older 64-digit hex key, or a passphrase of 10+ characters): paste it when asked (not shown), or export REPL_KEY=<key>, -k <key>, or a key file ~/.iosignal/repl-<board>.key
+# REPL key (XXXXXXXXXXXXXXXXXXXXXXXXX, hex of 32+ digits (older keys have 64), or a passphrase of 10+ characters): paste it when asked (not shown), or export REPL_KEY=<key>, -k <key>, or a key file ~/.iosignal/repl-<board>.key
 iosignal-repl find                    # boards on the same network
 iosignal-repl repl                    # interactive (Ctrl-] leaves, Ctrl-C goes to the board)
 iosignal-repl exec "print(1+1)"       # streamed output, exit code 1 on an exception
@@ -164,9 +170,19 @@ iosignal-repl ls / | cat /main.py | get /log.txt | put main.py | rm /x | mkdir /
 iosignal-repl info | reset
 ```
 
+#### Who can open a board
+
+| On the board | Who can open the remote REPL |
+| --- | --- |
+| a key in `/repl.json` | only those who know the key (a malformed key: nobody) |
+| no key | **anyone**: `iosignal-repl --open`, or the web IDE with the REPL key field empty |
+| `"repl": false` in `/iosignal.json` | nobody; the board is only a device |
+
+Go without a key only for a class or a bench test. To lock a board, run [tools/mpy_repl_key.py](tools/mpy_repl_key.py) or make a key on the USB setup page; to turn the remote REPL off, add `"repl": false` to `/iosignal.json`. Then reset the board. If a board was open, change the Wi-Fi password and device key it held.
+
 Server: `-s` or `IOSIGNAL_SERVER` (default `wss://io.iosignal.net/ws`). Board: `-b` or `IOSIGNAL_BOARD`; without it, the only board on the network. Make a REPL key with [tools/mpy_repl_key.py](tools/mpy_repl_key.py) or the USB setup page.
 
-The [web IDE](https://python.iosignal.net/) opens the same sealed session in a browser: the board's files, an editor and the REPL, examples, and files dropped from the computer go to the board.
+The [web IDE](https://python.iosignal.net/ide.html) opens the same sealed session in a browser: the board's files, an editor and the REPL, examples, and files dropped from the computer go to the board.
 
 ## Not supported
 

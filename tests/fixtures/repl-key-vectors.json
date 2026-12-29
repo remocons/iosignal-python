@@ -1,5 +1,5 @@
 {
- "about": "REPL key text -> key bytes (src/iosignal/replkey.py, web/replclient.js replKeyBytes). kind short/empty: no key.",
+ "about": "REPL key text -> key bytes (src/iosignal/replkey.py, web/replclient.js replKeyBytes). kind badhex/short/empty: no key.",
  "cases": [
   {
    "name": "hex 64 (old keys)",
@@ -50,10 +50,9 @@
    "hex": "3a9823ee5bb9b310d2f5f0195a27ab11f7481eae3779cf2a1d9887467c4b0301"
   },
   {
-   "name": "30 hex digits is a passphrase",
+   "name": "30 hex digits: an error (2026-12-13; was a passphrase)",
    "text": "0123456789abcdef0123456789abcd",
-   "kind": "passphrase",
-   "hex": "f535da04aa640bc245f6ea070df27020c0c2fe53fa6a3dbb604b1b2930189401"
+   "kind": "badhex"
   },
   {
    "name": "U is not base32: passphrase",
@@ -68,8 +67,18 @@
    "hex": "996d1af51df46bfffba82e5ee7caf6a20270989b068e9844edc4448dcc28f227"
   },
   {
+   "name": "33 hex digits (odd): an error",
+   "text": "0123456789abcdef0123456789abcdef0",
+   "kind": "badhex"
+  },
+  {
+   "name": "10 digits only: an error, not a passphrase",
+   "text": "1234567890",
+   "kind": "badhex"
+  },
+  {
    "name": "short",
-   "text": "abc123",
+   "text": "key12",
    "kind": "short"
   },
   {

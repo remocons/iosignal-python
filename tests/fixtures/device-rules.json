@@ -1,6 +1,6 @@
 {
   "about": "Cases every implementation of the IOSignal device rules must answer the same way (JavaScript, Kotlin, C++, Python). Inputs are the values a device sends; expected results follow shared/discovery.js (also the events), shared/state.js and shared/simulate.js.",
-  "rev": 5,
+  "rev": 6,
   "name": {
     "about": "parseName($name): split at the first \":\"; trim both parts; line breaks become spaces.",
     "cases": [
@@ -725,6 +725,51 @@
           "on": "1"
         },
         "changed": true
+      }
+    ]
+  },
+  "otherCommand": {
+    "about": "applyCommand(state, command) for any other command (2026-12-13): a command that is not on, off, toggle, all=N or key=value, such as a button name the device does not handle, and the state question \"?\", change nothing (changed false). The device still answers with its $state. Before 2026-12-13 the JS, Kotlin and Python handling stored it as last=<command>.",
+    "cases": [
+      {
+        "state": "on=0;level=50",
+        "command": "blink",
+        "fields": {
+          "on": "0",
+          "level": "50"
+        },
+        "changed": false
+      },
+      {
+        "state": "on=1",
+        "command": "PLAY",
+        "fields": {
+          "on": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "",
+        "command": "t",
+        "fields": {},
+        "changed": false
+      },
+      {
+        "state": "r1=0;r2=1",
+        "command": "?",
+        "fields": {
+          "r1": "0",
+          "r2": "1"
+        },
+        "changed": false
+      },
+      {
+        "state": "on=0",
+        "command": "9x=1",
+        "fields": {
+          "on": "0"
+        },
+        "changed": false
       }
     ]
   },

@@ -10,7 +10,7 @@
 - WebSocket(`ws://`, `wss://`)과 TCP(`cong://`, 아두이노 보드와 같은 연결)
 - [장치 규칙](https://docs.iosignal.net/docs/devices/types): IOSignal 앱에 나타나는 장치 만들기, 찾기, 명령 보내기
 - MicroPython: 보드를 장치로, 봉한 원격 REPL과 파일 전송(`iosignal-repl`)
-- [웹 IDE](https://python.iosignal.net/): USB로 보드를 준비하고, 어디서나 브라우저로 파일 편집·실행과 전송
+- [웹 IDE](https://python.iosignal.net/ide.html): USB로 보드를 준비하고, 어디서나 브라우저로 파일 편집·실행과 전송
 
 > **0.2.0부터 Boho 3(Ascon)를 씁니다.** 로그인은 IOSignal 서버 10.0.0 이상에서만 됩니다(익명 연결은 어느 서버나
 > 됩니다). 9.x 서버용으로 만든 장치 키는 다시 발급·등록해야 하고, 보드에는 0.2.0 패키지를 USB로 다시 설치해야
@@ -122,6 +122,11 @@ mip.install("github:remocons/iosignal-python")
 
 컴퓨터에서는 `mpremote mip install github:remocons/iosignal-python`. 둘 다 미리 컴파일한 `.mpy`를 설치합니다(0.3.1부터). 전에 `mip`으로 이전 버전을 설치한 보드는 `/lib/iosignal`의 파일을 먼저 지우세요. 그대로 두면 MicroPython이 예전 `.py`를 계속 실행합니다. 작은 ESP32-C3 보드가 받는 도중에 멈추면 Wi-Fi 송신 세기를 낮추고 다시 해 보세요: `network.WLAN(network.STA_IF).config(txpower=15)`. [tools/mpy_board_setup.py](tools/mpy_board_setup.py)는 USB로 미리 컴파일한 `.mpy`와 보드 설정을 넣고, [tools/mpy_wifi_setup.py](tools/mpy_wifi_setup.py)는 Wi-Fi 설정을 씁니다.
 
+> **주의: REPL 키가 없는 보드는 누구나 열 수 있습니다(0.4.0부터).** 보드를 찾은 사람(같은 네트워크에서 찾기, 또는 CID를
+> 아는 사람)은 누구나 원격 REPL을 열어 파일을 읽고 바꾸고 코드를 실행할 수 있고, 보드에 저장된 Wi-Fi 비밀번호와 장치 키도
+> 읽을 수 있습니다. 0.3.2까지는 키가 없으면 원격 REPL이 꺼져 있었으므로, **키 없는 보드는 업데이트하면 열립니다.**
+> 업데이트하기 전에 키를 넣거나 원격 REPL을 끄세요([방법](#누가-보드를-열-수-있나)).
+
 ### 보드를 장치로
 
 ```python
@@ -155,7 +160,7 @@ lamp.set(on="1")   # 내 코드에서 바꿔도 앱에 바로 보임
 REPL 키가 있는 보드는 어디서나 IOSignal을 거쳐 `mpremote`처럼 다룰 수 있습니다. 세션은 REPL 키와 일회용 X25519 키로 봉하므로(forward secrecy) 브로커는 봉한 바이트만 전달합니다.
 
 ```sh
-# REPL 키(XXXXXXXXXXXXXXXXXXXXXXXXX, 예전 64자리 hex, 또는 10자 이상 비밀 문구): 묻는 칸에 붙여 넣거나(화면에 안 보임), export REPL_KEY=<키>, -k <키>, 또는 키 파일 ~/.iosignal/repl-<보드>.key
+# REPL 키(XXXXXXXXXXXXXXXXXXXXXXXXX, 32자리 이상 hex(예전 키는 64자리), 또는 10자 이상 비밀 문구): 묻는 칸에 붙여 넣거나(화면에 안 보임), export REPL_KEY=<키>, -k <키>, 또는 키 파일 ~/.iosignal/repl-<보드>.key
 iosignal-repl find                    # 같은 네트워크의 보드
 iosignal-repl repl                    # 대화형 (Ctrl-] 나가기, Ctrl-C는 보드로)
 iosignal-repl exec "print(1+1)"       # 출력이 오는 대로, 예외면 종료 코드 1
@@ -164,9 +169,19 @@ iosignal-repl ls / | cat /main.py | get /log.txt | put main.py | rm /x | mkdir /
 iosignal-repl info | reset
 ```
 
+#### 누가 보드를 열 수 있나
+
+| 보드의 설정 | 원격 REPL을 열 수 있는 사람 |
+| --- | --- |
+| `/repl.json`에 키가 있음 | 그 키를 아는 사람만(형식이 틀린 키면 아무도 못 엶) |
+| 키가 없음 | **누구나**: `iosignal-repl --open`, 또는 웹 IDE에서 REPL 키 칸을 비움 |
+| `/iosignal.json`에 `"repl": false` | 아무도. 장치로만 동작 |
+
+실습이나 시험에만 키 없이 쓰세요. 잠그려면 [tools/mpy_repl_key.py](tools/mpy_repl_key.py)를 실행하거나 USB 설정 페이지에서 키를 만들고, 끄려면 `/iosignal.json`에 `"repl": false`를 넣은 뒤 보드를 다시 시작합니다. 열려 있던 보드라면 그 보드에 있던 Wi-Fi 비밀번호와 장치 키도 바꾸세요.
+
 서버는 `-s` 또는 `IOSIGNAL_SERVER`(기본 `wss://io.iosignal.net/ws`), 보드는 `-b` 또는 `IOSIGNAL_BOARD`이고, 안 주면 같은 네트워크에 하나뿐인 보드를 씁니다. REPL 키는 [tools/mpy_repl_key.py](tools/mpy_repl_key.py)나 USB 설정 페이지로 만듭니다.
 
-[웹 IDE](https://python.iosignal.net/)는 같은 봉한 세션을 브라우저에서 엽니다. 보드의 파일, 편집기와 REPL, 예제가 있고 컴퓨터의 파일을 끌어다 놓으면 보드에 올라갑니다.
+[웹 IDE](https://python.iosignal.net/ide.html)는 같은 봉한 세션을 브라우저에서 엽니다. 보드의 파일, 편집기와 REPL, 예제가 있고 컴퓨터의 파일을 끌어다 놓으면 보드에 올라갑니다.
 
 ## 지원하지 않는 것
 

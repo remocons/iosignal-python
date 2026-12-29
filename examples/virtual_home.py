@@ -3,7 +3,7 @@
     python examples/virtual_home.py wss://io.iosignal.net/ws --minutes 30
     python examples/virtual_home.py ws://127.0.0.1:19488 --category "테스트"
 
-They appear in remocon.kr and IOSignal Desktop on the same home network (same public IP), under one
+They appear in remocon.kr and app.iosignal.net on the same home network (same public IP), under one
 category. Devices: dimmer.1, rgb-light.1, switch4.1, fan.1 and a thermo-hygrometer.1 whose readings drift.
 Stop with Ctrl+C (or after --minutes); the server then publishes close and the apps drop them.
 """
